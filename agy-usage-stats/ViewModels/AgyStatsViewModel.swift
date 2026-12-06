@@ -871,9 +871,12 @@ public final class AgyStatsViewModel {
     
     // File Watcher
     private let watcher = AgyFileWatcher()
+    private let quotaValueTracker: QuotaValueCalibrationTracker
+    public var quotaCalibrationVersion: Int = 0
     
     public init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
+        self.quotaValueTracker = QuotaValueCalibrationTracker(userDefaults: userDefaults)
 
         // Load default values or fallback
         let savedCliDir = userDefaults.string(forKey: "agy_cliDir")
@@ -1919,12 +1922,18 @@ public final class AgyStatsViewModel {
         }
 
         guard let quota = await AgyQuotaService.fetchQuota(forceRefresh: shouldForce, expectedEmail: resolvedEmail) else { return }
+        let hasLiveSession = AgyQuotaService.hasActiveSession
         await MainActor.run {
             if self.activeConsumerEmail != resolvedEmail {
                 self.activeConsumerEmail = resolvedEmail
             }
             if self.stats.quotaInfo != quota {
                 self.stats.quotaInfo = quota
+            }
+            if hasLiveSession,
+               let updated = quota.lastUpdated,
+               Date().timeIntervalSince(updated) <= 15.0 {
+                self.ingestLiveQuotaObservation(quota, spendEntries: self.stats.consumerSpendEntries)
             }
         }
     }
@@ -1986,6 +1995,12 @@ public final class AgyStatsViewModel {
                 self.isConnected = connected
             }
             self.reconcileGcpBaseline(with: loadedStats)
+            if AgyQuotaService.hasActiveSession,
+               let quota = self.stats.quotaInfo,
+               let updated = quota.lastUpdated,
+               Date().timeIntervalSince(updated) <= 15.0 {
+                self.ingestLiveQuotaObservation(quota, spendEntries: self.stats.consumerSpendEntries)
+            }
             self.isRefreshing = false
             self.scheduleAdaptiveQuotaPolling()
         }
@@ -2004,6 +2019,47 @@ public final class AgyStatsViewModel {
         quotaPollingTask?.cancel()
     }
     
+    // MARK: - Quota Dollar-Value Calibration & Estimation
+
+    public func ingestLiveQuotaObservation(
+        _ quota: AgyQuotaInfo,
+        spendEntries: [AccountSpendEntry],
+        now: Date = Date()
+    ) {
+        if quotaValueTracker.ingestLiveQuota(quota, spendEntries: spendEntries, now: now) {
+            quotaCalibrationVersion += 1
+        }
+    }
+
+    public func estimatedQuotaDollarValue(
+        for bucket: AgyQuotaBucket,
+        in group: AgyQuotaGroup,
+        email: String?,
+        plan: String?,
+        now: Date = Date()
+    ) -> QuotaDollarEstimate? {
+        _ = quotaCalibrationVersion
+        return QuotaValueEstimator.estimate(
+            for: bucket,
+            in: group,
+            email: email,
+            plan: plan,
+            samples: quotaValueTracker.allSamples,
+            spendEntries: stats.consumerSpendEntries,
+            now: now
+        )
+    }
+
+    public var quotaCalibrationSampleCount: Int {
+        _ = quotaCalibrationVersion
+        return quotaValueTracker.sampleCount
+    }
+
+    public func resetQuotaCalibration() {
+        quotaValueTracker.reset()
+        quotaCalibrationVersion += 1
+    }
+
     // Helper actions
     public func revealInFinder() {
         let expanded = cliDir.replacingOccurrences(of: "~", with: NSHomeDirectory())

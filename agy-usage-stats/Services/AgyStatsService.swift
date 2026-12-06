@@ -1248,7 +1248,7 @@ nonisolated public enum AgyStatsService {
                             dayBucket.quotaOutputTokens += outTokens
                             dayBucket.quotaModelBreakdown[model.name, default: 0.0] += cost
                             quotaTotalCost += cost
-                            consumerSpendEntries.append(AccountSpendEntry(email: accName.lowercased(), timestamp: q.timestamp.timeIntervalSince1970, cost: cost))
+                            consumerSpendEntries.append(AccountSpendEntry(email: accName.lowercased(), timestamp: q.timestamp.timeIntervalSince1970, cost: cost, modelName: model.name))
                             if q.timestamp >= startOfToday { quotaTodayCost += cost }
                             if q.timestamp >= sevenDaysAgo { quotaWeekCost += cost }
                         }
@@ -1346,7 +1346,7 @@ nonisolated public enum AgyStatsService {
                     gcpSpendEntries.append(GcpSpendEntry(timestamp: genDate.timeIntervalSince1970, cost: cost))
                 } else {
                     quotaTotalCost += cost
-                    consumerSpendEntries.append(AccountSpendEntry(email: accName.lowercased(), timestamp: genDate.timeIntervalSince1970, cost: cost))
+                    consumerSpendEntries.append(AccountSpendEntry(email: accName.lowercased(), timestamp: genDate.timeIntervalSince1970, cost: cost, modelName: model.name))
                 }
                 
                 if genDate >= startOfToday {
@@ -3533,6 +3533,8 @@ nonisolated public enum AgyStatsService {
             // Orchestrator variants
             ("orchestrator (neon)", "Orchestrator (Neon)"),
             ("orchestrator-neon", "Orchestrator (Neon)"),
+            ("orchestrator (carbon)", "Orchestrator (Carbon)"),
+            ("orchestrator-carbon", "Orchestrator (Carbon)"),
             ("orchestrator (argon)", "Orchestrator (Argon)"),
             ("orchestrator-argon", "Orchestrator (Argon)"),
 

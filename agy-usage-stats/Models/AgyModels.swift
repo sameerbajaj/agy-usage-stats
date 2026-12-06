@@ -533,11 +533,13 @@ nonisolated public struct AccountSpendEntry: Codable, Equatable, Hashable, Senda
     public let email: String
     public let timestamp: TimeInterval
     public let cost: Double
+    public let modelName: String?
 
-    public init(email: String, timestamp: TimeInterval, cost: Double) {
+    public init(email: String, timestamp: TimeInterval, cost: Double, modelName: String? = nil) {
         self.email = email
         self.timestamp = timestamp
         self.cost = cost
+        self.modelName = modelName
     }
 }
 
@@ -784,6 +786,7 @@ nonisolated public struct ModelCostInfo: Identifiable, Codable, Hashable, Sendab
             ModelCostInfo(name: "Gemini 4 Carbon (Low)", inputPricePerMillion: carbonPricing.input, outputPricePerMillion: carbonPricing.output, cachedInputPricePerMillion: carbonPricing.cached, tier: .low),
             ModelCostInfo(name: "Gemini 4 Carbon (Medium)", inputPricePerMillion: carbonPricing.input, outputPricePerMillion: carbonPricing.output, cachedInputPricePerMillion: carbonPricing.cached, tier: .medium),
             ModelCostInfo(name: "Gemini 4 Carbon (High)", inputPricePerMillion: carbonPricing.input, outputPricePerMillion: carbonPricing.output, cachedInputPricePerMillion: carbonPricing.cached, tier: .high),
+            ModelCostInfo(name: "Orchestrator (Carbon)", inputPricePerMillion: carbonPricing.input, outputPricePerMillion: carbonPricing.output, cachedInputPricePerMillion: carbonPricing.cached, tier: .high),
 
             // Frontier / Gemini 4 (Argon)
             ModelCostInfo(name: "Gemini 4 Argon (Low)", inputPricePerMillion: 4.00, outputPricePerMillion: 20.00, cachedInputPricePerMillion: 0.20, tier: .low),
@@ -792,9 +795,9 @@ nonisolated public struct ModelCostInfo: Identifiable, Codable, Hashable, Sendab
             ModelCostInfo(name: "Orchestrator (Argon)", inputPricePerMillion: 4.00, outputPricePerMillion: 20.00, cachedInputPricePerMillion: 0.20, tier: .high),
 
             // Claude 5.5 Series
-            ModelCostInfo(name: "Claude Sonnet 5.5 (Low)", inputPricePerMillion: 2.00, outputPricePerMillion: 10.00, cachedInputPricePerMillion: 0.20, tier: .low),
-            ModelCostInfo(name: "Claude Sonnet 5.5 (Medium)", inputPricePerMillion: 2.00, outputPricePerMillion: 10.00, cachedInputPricePerMillion: 0.20, tier: .medium),
-            ModelCostInfo(name: "Claude Sonnet 5.5 (High)", inputPricePerMillion: 2.00, outputPricePerMillion: 10.00, cachedInputPricePerMillion: 0.20, tier: .high),
+            ModelCostInfo(name: "Claude Sonnet 5.5 (Low)", inputPricePerMillion: 2.00, outputPricePerMillion: 10.00, cachedInputPricePerMillion: 0.10, tier: .low),
+            ModelCostInfo(name: "Claude Sonnet 5.5 (Medium)", inputPricePerMillion: 2.00, outputPricePerMillion: 10.00, cachedInputPricePerMillion: 0.10, tier: .medium),
+            ModelCostInfo(name: "Claude Sonnet 5.5 (High)", inputPricePerMillion: 2.00, outputPricePerMillion: 10.00, cachedInputPricePerMillion: 0.10, tier: .high),
             ModelCostInfo(name: "Claude Opus 5.5 (Low)", inputPricePerMillion: 4.00, outputPricePerMillion: 20.00, cachedInputPricePerMillion: 0.20, tier: .low),
             ModelCostInfo(name: "Claude Opus 5.5 (Medium)", inputPricePerMillion: 4.00, outputPricePerMillion: 20.00, cachedInputPricePerMillion: 0.20, tier: .medium),
             ModelCostInfo(name: "Claude Opus 5.5 (High)", inputPricePerMillion: 4.00, outputPricePerMillion: 20.00, cachedInputPricePerMillion: 0.20, tier: .high),

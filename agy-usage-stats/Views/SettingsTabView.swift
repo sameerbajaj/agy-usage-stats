@@ -753,6 +753,28 @@ struct SettingsTabView: View {
                     }
                 }
 
+                if viewModel.quotaCalibrationSampleCount > 0 {
+                    Rectangle().fill(theme.divider).frame(height: 0.75)
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Quota $ Calibration")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(theme.textPrimary.opacity(0.9))
+                            Text("\(viewModel.quotaCalibrationSampleCount) local samples")
+                                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(theme.textSecondary)
+                        }
+                        Spacer()
+                        Button("Reset") {
+                            viewModel.resetQuotaCalibration()
+                        }
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+
                 Rectangle().fill(theme.divider).frame(height: 0.75)
 
                 Text("Toggle inactive accounts off to keep the top bar clean. Switch active accounts anytime via agy /login.")

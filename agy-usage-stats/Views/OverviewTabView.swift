@@ -890,7 +890,7 @@ public struct OverviewTabView: View {
                         if index > 0 {
                             Rectangle().fill(theme.divider).frame(height: 1)
                         }
-                        quotaGroupSection(group: group)
+                        quotaGroupSection(group: group, summary: summary)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 10)
                     }
@@ -949,7 +949,7 @@ public struct OverviewTabView: View {
         .themedCardStyle(theme: theme)
     }
 
-    private func quotaGroupSection(group: AgyQuotaGroup) -> some View {
+    private func quotaGroupSection(group: AgyQuotaGroup, summary: SubscriptionAccountSummary) -> some View {
         let accent = compactGroupAccent(group.displayName)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -967,15 +967,23 @@ public struct OverviewTabView: View {
 
             VStack(spacing: 7) {
                 ForEach(group.sortedBuckets) { bucket in
-                    quotaBucketRow(bucket: bucket)
+                    quotaBucketRow(bucket: bucket, group: group, summary: summary)
                 }
             }
         }
     }
 
-    private func quotaBucketRow(bucket: AgyQuotaBucket) -> some View {
+    private func quotaBucketRow(bucket: AgyQuotaBucket, group: AgyQuotaGroup, summary: SubscriptionAccountSummary) -> some View {
         let isIdle = bucket.isWindowTimerIdle()
         let pacing = bucket.pacing()
+        let dollarEstimate = bucket.disabled
+            ? nil
+            : viewModel.estimatedQuotaDollarValue(
+                for: bucket,
+                in: group,
+                email: summary.email,
+                plan: summary.plan
+            )
 
         return VStack(alignment: .leading, spacing: 2.5) {
             HStack(spacing: 8) {
@@ -1039,14 +1047,39 @@ public struct OverviewTabView: View {
                 }
             }
 
-            if let pacing {
-                pacingCaptionRow(pacing: pacing)
+            if pacing != nil || dollarEstimate != nil {
+                bucketCaptionRow(pacing: pacing, dollarEstimate: dollarEstimate, isIdle: isIdle)
                     .padding(.leading, 52)
             }
         }
     }
 
-    private func pacingCaptionRow(pacing: QuotaPacing) -> some View {
+    private func bucketCaptionRow(pacing: QuotaPacing?, dollarEstimate: QuotaDollarEstimate?, isIdle: Bool) -> some View {
+        HStack(spacing: 4) {
+            if let pacing {
+                pacingTextLabels(pacing: pacing)
+                    .help(pacing.tooltipText)
+            }
+
+            Spacer(minLength: 4)
+
+            if let dollarEstimate {
+                let isCalibrated: Bool = {
+                    if case .calibratedLocal = dollarEstimate.source { return true }
+                    return false
+                }()
+                Text(dollarEstimate.compactBarLabel(isIdle: isIdle))
+                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(isCalibrated ? theme.costGreen.opacity(0.92) : theme.textSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .help(dollarEstimate.tooltipText)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pacingTextLabels(pacing: QuotaPacing) -> some View {
         let statusColor: Color = {
             switch pacing.status {
             case .surplus: return theme.costGreen.opacity(0.92)
@@ -1055,7 +1088,7 @@ public struct OverviewTabView: View {
             }
         }()
 
-        return HStack(spacing: 4) {
+        HStack(spacing: 4) {
             Text(pacing.deltaLabel)
                 .font(.system(size: 8.5, weight: .semibold, design: .rounded))
                 .foregroundStyle(statusColor)
@@ -1067,7 +1100,12 @@ public struct OverviewTabView: View {
             Text(pacing.budgetLabel)
                 .font(.system(size: 8.5, weight: .medium, design: .monospaced))
                 .foregroundStyle(theme.textSecondary)
+        }
+    }
 
+    private func pacingCaptionRow(pacing: QuotaPacing) -> some View {
+        HStack(spacing: 4) {
+            pacingTextLabels(pacing: pacing)
             Spacer(minLength: 0)
         }
         .help(pacing.tooltipText)
