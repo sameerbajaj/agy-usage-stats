@@ -192,17 +192,27 @@ struct SettingsTabView: View {
         trailing: String? = nil,
         @ViewBuilder content: () -> Content
     ) -> some View {
+        settingsCard(title: title, trailingContent: {
+            if let trailing {
+                Text(trailing)
+                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(theme.textTertiary)
+            }
+        }, content: content)
+    }
+
+    private func settingsCard<Content: View, TrailingContent: View>(
+        title: String,
+        @ViewBuilder trailingContent: () -> TrailingContent,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(title)
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(theme.textSecondary)
                 Spacer()
-                if let trailing {
-                    Text(trailing)
-                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(theme.textTertiary)
-                }
+                trailingContent()
             }
             .padding(.horizontal, 4)
 
@@ -248,30 +258,6 @@ struct SettingsTabView: View {
             }
 
             if viewModel.menuBarLayoutStyle != .classicRings {
-                settingsDivider
-                settingsRow("Top Row") {
-                    Picker("", selection: $viewModel.compactTopSlot) {
-                        ForEach(MenuBarSlotSource.topSlotCases) { src in
-                            Text(src.rawValue).tag(src)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .controlSize(.small)
-                }
-
-                settingsDivider
-                settingsRow("Bottom Row") {
-                    Picker("", selection: $viewModel.compactBottomSlot) {
-                        ForEach(MenuBarSlotSource.bottomSlotCases) { src in
-                            Text(src.rawValue).tag(src)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .controlSize(.small)
-                }
-
                 if viewModel.menuBarLayoutStyle == .compactStacked {
                     settingsDivider
                     settingsRow("Details") {
@@ -293,7 +279,7 @@ struct SettingsTabView: View {
                             .labelsHidden()
                     }
 
-                    if viewModel.showMuseTracking && viewModel.showMenuBarRowIcons {
+                    if viewModel.showMenuBarRowIcons && viewModel.usesMuseInCompactBars {
                         settingsDivider
                         settingsRow("Muse Icon") {
                             Picker("", selection: $viewModel.museMenuBarIconStyle) {
@@ -403,6 +389,86 @@ struct SettingsTabView: View {
             }
         }
 
+        if viewModel.menuBarLayoutStyle != .classicRings {
+            settingsCard(title: "BARS", trailingContent: {
+                if viewModel.compactBottomSlot != .none {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            viewModel.swapCompactSlots()
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                            Text("Swap")
+                                .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                        }
+                        .foregroundStyle(theme.linkBlue)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Swap Top and Bottom bars")
+                }
+            }) {
+                barPresetPickerStrip
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+
+                settingsDivider
+                settingsRow(
+                    "Top Bar",
+                    subtitle: (viewModel.compactTopSlot == .museWeekly && viewModel.museQuota == nil) ? "Connect Muse in Accounts tab" : nil,
+                    subtitleColor: theme.textTertiary
+                ) {
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { viewModel.compactTopSlot },
+                            set: { newSlot in
+                                viewModel.compactTopSlot = newSlot
+                                if newSlot == .museWeekly && !viewModel.showMuseTracking {
+                                    viewModel.showMuseTracking = true
+                                }
+                            }
+                        )
+                    ) {
+                        ForEach(MenuBarSlotSource.topSlotCases) { src in
+                            Text(src.rawValue).tag(src)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .controlSize(.small)
+                }
+
+                settingsDivider
+                settingsRow(
+                    "Bottom Bar",
+                    subtitle: (viewModel.compactBottomSlot == .museWeekly && viewModel.museQuota == nil) ? "Connect Muse in Accounts tab" : nil,
+                    subtitleColor: theme.textTertiary
+                ) {
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { viewModel.compactBottomSlot },
+                            set: { newSlot in
+                                viewModel.compactBottomSlot = newSlot
+                                if newSlot == .museWeekly && !viewModel.showMuseTracking {
+                                    viewModel.showMuseTracking = true
+                                }
+                            }
+                        )
+                    ) {
+                        ForEach(MenuBarSlotSource.bottomSlotCases) { src in
+                            Text(src.rawValue).tag(src)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .controlSize(.small)
+                }
+            }
+        }
+
         settingsCard(title: "INDICATORS") {
             settingsRow("Pace Marker", subtitle: "Steady linear pace tick") {
                 Toggle("", isOn: $viewModel.showMenuBarPaceIndicator.animation(.easeInOut(duration: 0.15)))
@@ -463,6 +529,47 @@ struct SettingsTabView: View {
                         .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(isSelected ? theme.cardFillHovered : Color.clear)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5)
+                                .stroke(isSelected ? theme.cardStroke : Color.clear, lineWidth: 0.5)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(theme.surfaceSecondary)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(theme.cardStroke.opacity(0.55), lineWidth: 0.5)
+        )
+    }
+
+    private var barPresetPickerStrip: some View {
+        let activePreset = viewModel.activeBarPreset
+        return HStack(spacing: 2) {
+            ForEach(MenuBarBarPreset.allCases) { preset in
+                let isSelected = (activePreset == preset)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        viewModel.applyBarPreset(preset)
+                    }
+                } label: {
+                    Text(preset.rawValue)
+                        .font(.system(size: 9.5, weight: isSelected ? .semibold : .medium, design: .rounded))
+                        .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 4)
+                        .lineLimit(1)
                         .background(
                             RoundedRectangle(cornerRadius: 5)
                                 .fill(isSelected ? theme.cardFillHovered : Color.clear)

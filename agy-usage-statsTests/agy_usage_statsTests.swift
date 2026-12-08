@@ -3525,6 +3525,153 @@ struct agy_usage_statsTests {
         let gcp = orchCarbon!.estimateTokensAndCost(for: gcpQ)
         #expect(abs(gcp.cost - 26.62) < 0.0001)
     }
+
+    @Test func testFlexibleDualBarPresetsStrictBucketsAndSmartGlyphs() {
+        let suiteName = "test-suite-\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. Symmetric Top/Bottom slot options
+        #expect(MenuBarSlotSource.topSlotCases.contains(.geminiFiveHour))
+        #expect(MenuBarSlotSource.topSlotCases.contains(.geminiWeekly))
+        #expect(MenuBarSlotSource.topSlotCases.contains(.museWeekly))
+        #expect(MenuBarSlotSource.topSlotCases.contains(.claudeFiveHour))
+        #expect(MenuBarSlotSource.topSlotCases.contains(.claudeWeekly))
+        #expect(MenuBarSlotSource.topSlotCases.contains(.agyActiveFiveHour))
+        #expect(MenuBarSlotSource.topSlotCases.contains(.agyActiveWeekly))
+        #expect(MenuBarSlotSource.topSlotCases.contains(.agyActiveAuto))
+        #expect(!MenuBarSlotSource.topSlotCases.contains(.none))
+
+        for source in MenuBarSlotSource.topSlotCases {
+            #expect(MenuBarSlotSource.bottomSlotCases.contains(source))
+        }
+        #expect(MenuBarSlotSource.bottomSlotCases.contains(.none))
+
+        // 2. Presets, auto-enabling Muse tracking on Muse presets, custom combos, and Swap
+        let vm = AgyStatsViewModel(userDefaults: isolatedDefaults)
+        vm.showMuseTracking = false
+        vm.showMenuBarSpend = false
+
+        vm.applyBarPreset(.geminiDual)
+        #expect(vm.compactTopSlot == .geminiFiveHour)
+        #expect(vm.compactBottomSlot == .geminiWeekly)
+        #expect(vm.activeBarPreset == .geminiDual)
+        #expect(vm.showMuseTracking == false)
+        #expect(vm.usesMuseInCompactBars == false)
+
+        vm.applyBarPreset(.geminiAndMuse)
+        #expect(vm.compactTopSlot == .geminiWeekly)
+        #expect(vm.compactBottomSlot == .museWeekly)
+        #expect(vm.activeBarPreset == .geminiAndMuse)
+        #expect(vm.showMuseTracking == true)
+        #expect(vm.usesMuseInCompactBars == true)
+
+        vm.compactTopSlot = .claudeFiveHour
+        vm.compactBottomSlot = .geminiWeekly
+        #expect(vm.activeBarPreset == nil)
+
+        vm.swapCompactSlots()
+        #expect(vm.compactTopSlot == .geminiWeekly)
+        #expect(vm.compactBottomSlot == .claudeFiveHour)
+
+        vm.compactBottomSlot = .none
+        vm.swapCompactSlots()
+        #expect(vm.compactTopSlot == .geminiWeekly)
+        #expect(vm.compactBottomSlot == .none)
+
+        // 3. Strict bucket resolution: exhausted 5h must NOT clobber non-zero Weekly,
+        // while weekly exhaustion disables 5h and reports 0%.
+        let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+
+        vm.stats.quotaInfo = AgyQuotaInfo(
+            email: "primary@acme.io",
+            plan: "Google AI Pro",
+            groups: [
+                AgyQuotaGroup(displayName: "Gemini Models", buckets: [
+                    AgyQuotaBucket(
+                        bucketId: "gemini-5h",
+                        displayName: "Five Hour Limit Remaining",
+                        remainingFraction: 0.0,
+                        resetDescription: "Resets in 2 hours",
+                        disabled: false,
+                        resetTime: iso.string(from: now.addingTimeInterval(2 * 3600)),
+                        isTimerStarted: true
+                    ),
+                    AgyQuotaBucket(
+                        bucketId: "gemini-weekly",
+                        displayName: "Weekly Limit Remaining",
+                        remainingFraction: 0.62,
+                        resetDescription: "Resets in 4 days",
+                        disabled: false,
+                        resetTime: iso.string(from: now.addingTimeInterval(4 * 86400)),
+                        isTimerStarted: true
+                    )
+                ]),
+                AgyQuotaGroup(displayName: "Claude and GPT models", buckets: [
+                    AgyQuotaBucket(
+                        bucketId: "3p-5h",
+                        displayName: "Five Hour Limit Remaining",
+                        remainingFraction: 0.15,
+                        resetDescription: "Weekly limit reached",
+                        disabled: true,
+                        resetTime: nil
+                    ),
+                    AgyQuotaBucket(
+                        bucketId: "3p-weekly",
+                        displayName: "Weekly Limit Remaining",
+                        remainingFraction: 0.0,
+                        resetDescription: "Resets in 2 days",
+                        disabled: false,
+                        resetTime: iso.string(from: now.addingTimeInterval(2 * 86400)),
+                        isTimerStarted: true
+                    )
+                ])
+            ]
+        )
+        vm.museQuota = MuseQuotaInfo(
+            planName: "Muse Free",
+            subscriptionType: "FREE",
+            percentUsed: 25.0,
+            resetsAt: now.addingTimeInterval(5 * 86400)
+        )
+
+        let strict5h = vm.resolveCompactSlot(.geminiFiveHour, now: now)
+        let strictWeekly = vm.resolveCompactSlot(.geminiWeekly, now: now)
+        #expect(strict5h?.remainingFraction == 0.0)
+        #expect(strict5h?.windowBadge == .fiveHour)
+        #expect(strict5h?.modelBadge == .gemini)
+        #expect(abs((strictWeekly?.remainingFraction ?? 0.0) - 0.62) < 0.001)
+        #expect(strictWeekly?.windowBadge == .weekly)
+        #expect(strictWeekly?.modelBadge == .gemini)
+
+        let claudeDisabled5h = vm.resolveCompactSlot(.claudeFiveHour, now: now)
+        #expect(claudeDisabled5h?.remainingFraction == 0.0)
+
+        // 4. Smart dual-AGY row glyph resolution
+        let gem5hSlot = vm.resolveCompactSlot(.geminiFiveHour, now: now)!
+        let gemWkSlot = vm.resolveCompactSlot(.geminiWeekly, now: now)!
+        let museWkSlot = vm.resolveCompactSlot(.museWeekly, now: now)!
+        let claudeWkSlot = vm.resolveCompactSlot(.claudeWeekly, now: now)!
+
+        #expect(AgyMenuBarRenderer.resolveCompactRowGlyphs(for: [gem5hSlot, gemWkSlot]) == [.text("5h"), .text("7d")])
+        #expect(AgyMenuBarRenderer.resolveCompactRowGlyphs(for: [gemWkSlot, museWkSlot]) == [.agyChevron, .museIcon])
+        #expect(AgyMenuBarRenderer.resolveCompactRowGlyphs(for: [gemWkSlot, claudeWkSlot]) == [.text("G"), .text("C")])
+        #expect(AgyMenuBarRenderer.resolveCompactRowGlyphs(for: [gem5hSlot, claudeWkSlot]) == [.text("G5"), .text("Cw")])
+
+        // 5. Render Gemini 5h / Wk in both Compact Stacked (Bar + % + Time) and Bars Only
+        vm.applyBarPreset(.geminiDual)
+        vm.menuBarLayoutStyle = .compactStacked
+        vm.compactMenuBarDetail = .barPercentAndTime
+        vm.showMenuBarRowIcons = true
+        let stackedImg = vm.makeMenuBarImage()
+        #expect(stackedImg.size.width > 20.0 && stackedImg.size.width <= 94.0)
+
+        vm.menuBarLayoutStyle = .barsOnly
+        let barsImg = vm.makeMenuBarImage()
+        #expect(barsImg.size.width > 18.0 && barsImg.size.width <= 26.0)
+    }
 }
 
 

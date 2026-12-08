@@ -145,11 +145,35 @@ public enum MenuBarSlotSource: String, Codable, CaseIterable, Identifiable {
     public var id: String { rawValue }
 
     public static var topSlotCases: [MenuBarSlotSource] {
-        allCases.filter { $0 != .none }
+        [.geminiFiveHour, .geminiWeekly, .agyActiveFiveHour, .agyActiveWeekly, .agyActiveAuto, .claudeFiveHour, .claudeWeekly, .museWeekly]
     }
 
     public static var bottomSlotCases: [MenuBarSlotSource] {
-        [.museWeekly, .agyActiveWeekly, .agyActiveFiveHour, .geminiWeekly, .claudeFiveHour, .claudeWeekly, .none]
+        [.geminiWeekly, .geminiFiveHour, .museWeekly, .agyActiveWeekly, .agyActiveFiveHour, .agyActiveAuto, .claudeWeekly, .claudeFiveHour, .none]
+    }
+}
+
+public enum MenuBarBarPreset: String, CaseIterable, Identifiable {
+    case geminiDual = "Gemini 5h / Wk"
+    case geminiAndMuse = "Gemini / Muse"
+    case agyAndMuse = "AGY 5h / Muse"
+
+    public var id: String { rawValue }
+
+    public var topSlot: MenuBarSlotSource {
+        switch self {
+        case .geminiDual: return .geminiFiveHour
+        case .geminiAndMuse: return .geminiWeekly
+        case .agyAndMuse: return .agyActiveFiveHour
+        }
+    }
+
+    public var bottomSlot: MenuBarSlotSource {
+        switch self {
+        case .geminiDual: return .geminiWeekly
+        case .geminiAndMuse: return .museWeekly
+        case .agyAndMuse: return .museWeekly
+        }
     }
 }
 
@@ -344,6 +368,29 @@ public final class AgyStatsViewModel {
         didSet {
             userDefaults.set(compactBottomSlot.rawValue, forKey: "agy_compactBottomSlot")
         }
+    }
+
+    public var activeBarPreset: MenuBarBarPreset? {
+        MenuBarBarPreset.allCases.first { $0.topSlot == compactTopSlot && $0.bottomSlot == compactBottomSlot }
+    }
+
+    public var usesMuseInCompactBars: Bool {
+        compactTopSlot == .museWeekly || compactBottomSlot == .museWeekly
+    }
+
+    public func applyBarPreset(_ preset: MenuBarBarPreset) {
+        compactTopSlot = preset.topSlot
+        compactBottomSlot = preset.bottomSlot
+        if (preset.topSlot == .museWeekly || preset.bottomSlot == .museWeekly) && !showMuseTracking {
+            showMuseTracking = true
+        }
+    }
+
+    public func swapCompactSlots() {
+        guard compactBottomSlot != .none else { return }
+        let oldTop = compactTopSlot
+        compactTopSlot = compactBottomSlot
+        compactBottomSlot = oldTop
     }
 
     public var showMenuBarRowIcons: Bool {
@@ -1339,8 +1386,40 @@ public final class AgyStatsViewModel {
         }
     }
 
-    private func getBucket(forGroup group: AgyQuotaGroup?, target: IconQuotaLimitTarget) -> AgyQuotaBucket? {
+    private func getBucket(forGroup group: AgyQuotaGroup?, target: IconQuotaLimitTarget, preferStrictTarget: Bool = false) -> AgyQuotaBucket? {
         guard let group = group else { return nil }
+
+        let weeklyBucket = group.buckets.first { bucket in
+            let name = bucket.displayName.lowercased()
+            let id = bucket.bucketId.lowercased()
+            return name.contains("week") || id.contains("week")
+        }
+        let fiveHourBucket = group.buckets.first { bucket in
+            let name = bucket.displayName.lowercased()
+            let id = bucket.bucketId.lowercased()
+            return name.contains("5h") || id.contains("5h") || name.contains("five") || id.contains("five")
+        }
+
+        if preferStrictTarget {
+            switch target {
+            case .weekly:
+                if let weeklyBucket {
+                    return weeklyBucket
+                }
+            case .fiveHour:
+                if let fiveHourBucket {
+                    if fiveHourBucket.disabled == true,
+                       weeklyBucket?.disabled != true,
+                       (weeklyBucket?.remainingFraction ?? 1.0) <= 0.0,
+                       let weeklyBucket {
+                        return weeklyBucket
+                    }
+                    return fiveHourBucket
+                }
+            case .auto:
+                break
+            }
+        }
 
         // If any bucket in the group is at 0.0 remaining (e.g. weekly limit exhausted),
         // the effective remaining quota for this entire model group is 0.0!
@@ -1579,26 +1658,46 @@ public final class AgyStatsViewModel {
                 pacing: pacing,
                 resetShortText: muse.ultraCompactCountdown(now: now),
                 accentColor: MenuBarPresentationResolver.museIndigoColor,
-                isIdle: false
+                isIdle: false,
+                windowBadge: .weekly,
+                modelBadge: .muse
             )
 
         case .agyActiveFiveHour, .agyActiveWeekly, .agyActiveAuto,
              .geminiFiveHour, .geminiWeekly, .claudeFiveHour, .claudeWeekly:
             let group: AgyQuotaGroup?
             let target: IconQuotaLimitTarget
+            let modelBadge: CompactMenuBarSlotData.ModelBadge
             switch source {
-            case .agyActiveFiveHour: group = getActiveGroup(); target = .fiveHour
-            case .agyActiveWeekly:   group = getActiveGroup(); target = .weekly
-            case .agyActiveAuto:     group = getActiveGroup(); target = .auto
-            case .geminiFiveHour:    group = getGeminiGroup(); target = .fiveHour
-            case .geminiWeekly:      group = getGeminiGroup(); target = .weekly
-            case .claudeFiveHour:    group = getClaudeGroup(); target = .fiveHour
-            case .claudeWeekly:      group = getClaudeGroup(); target = .weekly
+            case .agyActiveFiveHour: group = getActiveGroup(); target = .fiveHour; modelBadge = .active
+            case .agyActiveWeekly:   group = getActiveGroup(); target = .weekly; modelBadge = .active
+            case .agyActiveAuto:     group = getActiveGroup(); target = .auto; modelBadge = .active
+            case .geminiFiveHour:    group = getGeminiGroup(); target = .fiveHour; modelBadge = .gemini
+            case .geminiWeekly:      group = getGeminiGroup(); target = .weekly; modelBadge = .gemini
+            case .claudeFiveHour:    group = getClaudeGroup(); target = .fiveHour; modelBadge = .claude
+            case .claudeWeekly:      group = getClaudeGroup(); target = .weekly; modelBadge = .claude
             default:                 return nil
             }
-            guard let bucket = getBucket(forGroup: group, target: target),
+            guard let bucket = getBucket(forGroup: group, target: target, preferStrictTarget: true),
                   let frac = bucket.remainingFraction else {
                 return nil
+            }
+            let windowBadge: CompactMenuBarSlotData.WindowBadge
+            switch target {
+            case .fiveHour:
+                windowBadge = .fiveHour
+            case .weekly:
+                windowBadge = .weekly
+            case .auto:
+                let bName = bucket.displayName.lowercased()
+                let bId = bucket.bucketId.lowercased()
+                if bName.contains("week") || bId.contains("week") {
+                    windowBadge = .weekly
+                } else if bName.contains("5h") || bId.contains("5h") || bName.contains("five") || bId.contains("five") {
+                    windowBadge = .fiveHour
+                } else {
+                    windowBadge = .auto
+                }
             }
             let clamped = max(0.0, min(1.0, frac))
             let isIdle = bucket.isWindowTimerIdle(now: now)
@@ -1611,7 +1710,9 @@ public final class AgyStatsViewModel {
                 pacing: pacing,
                 resetShortText: ultraCompactCountdown(for: bucket, now: now),
                 accentColor: MenuBarPresentationResolver.healthyGreenColor,
-                isIdle: isIdle
+                isIdle: isIdle,
+                windowBadge: windowBadge,
+                modelBadge: modelBadge
             )
         }
     }

@@ -104,26 +104,56 @@ struct MenuBarLabel: View {
             lines.append("Account: \(plan)")
         }
         lines.append("Active: \(viewModel.activeModelDisplayName)")
-        if let g = viewModel.geminiUsageFraction {
-            let paceSuffix = viewModel.geminiNumberPacing.map { " (\($0.deltaLabel) · \($0.budgetLabel))" } ?? ""
-            lines.append("Gemini: \(QuotaPacing.formatSmartPercent(g * 100))\(paceSuffix)")
-        }
-        if let carb = viewModel.carbonUsageFraction {
-            lines.append("Carbon: \(QuotaPacing.formatSmartPercent(carb * 100))")
-        }
-        if let a = viewModel.argonUsageFraction {
-            lines.append("Argon: \(QuotaPacing.formatSmartPercent(a * 100))")
-        }
-        if let c = viewModel.claudeUsageFraction {
-            let paceSuffix = viewModel.claudeNumberPacing.map { " (\($0.deltaLabel) · \($0.budgetLabel))" } ?? ""
-            lines.append("Claude: \(QuotaPacing.formatSmartPercent(c * 100))\(paceSuffix)")
-        }
-        if viewModel.showMuseTracking, let muse = viewModel.museQuota?.normalizedForCurrentTime() {
-            let resetPart = muse.compactCountdown().map { " · resets in \($0)" } ?? ""
-            let pacePart = muse.pacing().map { " · \($0.deltaLabel), \($0.budgetLabel)" } ?? ""
-            lines.append("Muse (\(muse.planName)): \(QuotaPacing.formatSmartPercent(muse.remainingPercent)) left (\(QuotaPacing.formatSmartPercent(muse.percentUsed)) used)\(resetPart)\(pacePart)")
-            if let topupText = muse.topupTokensLeftText {
-                lines.append("Muse Additional Tokens: \(topupText)")
+        if viewModel.menuBarLayoutStyle != .classicRings {
+            let slotSources = [viewModel.compactTopSlot, viewModel.compactBottomSlot]
+            var appendedCompact = false
+            for src in slotSources where src != .none {
+                if let slot = viewModel.resolveCompactSlot(src) {
+                    let resetPart = slot.resetShortText.map { " · resets in \($0)" } ?? ""
+                    let pacePart = slot.pacing.map { " · \($0.deltaLabel), \($0.budgetLabel)" } ?? ""
+                    lines.append("\(src.rawValue): \(QuotaPacing.formatSmartPercent(slot.displayPercent)) left\(resetPart)\(pacePart)")
+                    appendedCompact = true
+                }
+            }
+            if !appendedCompact {
+                if let g = viewModel.geminiUsageFraction {
+                    let paceSuffix = viewModel.geminiNumberPacing.map { " (\($0.deltaLabel) · \($0.budgetLabel))" } ?? ""
+                    lines.append("Gemini: \(QuotaPacing.formatSmartPercent(g * 100))\(paceSuffix)")
+                }
+                if let c = viewModel.claudeUsageFraction {
+                    let paceSuffix = viewModel.claudeNumberPacing.map { " (\($0.deltaLabel) · \($0.budgetLabel))" } ?? ""
+                    lines.append("Claude: \(QuotaPacing.formatSmartPercent(c * 100))\(paceSuffix)")
+                }
+            }
+            if viewModel.showMuseTracking,
+               !slotSources.contains(.museWeekly),
+               let muse = viewModel.museQuota?.normalizedForCurrentTime() {
+                let resetPart = muse.compactCountdown().map { " · resets in \($0)" } ?? ""
+                let pacePart = muse.pacing().map { " · \($0.deltaLabel), \($0.budgetLabel)" } ?? ""
+                lines.append("Muse (\(muse.planName)): \(QuotaPacing.formatSmartPercent(muse.remainingPercent)) left (\(QuotaPacing.formatSmartPercent(muse.percentUsed)) used)\(resetPart)\(pacePart)")
+            }
+        } else {
+            if let g = viewModel.geminiUsageFraction {
+                let paceSuffix = viewModel.geminiNumberPacing.map { " (\($0.deltaLabel) · \($0.budgetLabel))" } ?? ""
+                lines.append("Gemini: \(QuotaPacing.formatSmartPercent(g * 100))\(paceSuffix)")
+            }
+            if let carb = viewModel.carbonUsageFraction {
+                lines.append("Carbon: \(QuotaPacing.formatSmartPercent(carb * 100))")
+            }
+            if let a = viewModel.argonUsageFraction {
+                lines.append("Argon: \(QuotaPacing.formatSmartPercent(a * 100))")
+            }
+            if let c = viewModel.claudeUsageFraction {
+                let paceSuffix = viewModel.claudeNumberPacing.map { " (\($0.deltaLabel) · \($0.budgetLabel))" } ?? ""
+                lines.append("Claude: \(QuotaPacing.formatSmartPercent(c * 100))\(paceSuffix)")
+            }
+            if viewModel.showMuseTracking, let muse = viewModel.museQuota?.normalizedForCurrentTime() {
+                let resetPart = muse.compactCountdown().map { " · resets in \($0)" } ?? ""
+                let pacePart = muse.pacing().map { " · \($0.deltaLabel), \($0.budgetLabel)" } ?? ""
+                lines.append("Muse (\(muse.planName)): \(QuotaPacing.formatSmartPercent(muse.remainingPercent)) left (\(QuotaPacing.formatSmartPercent(muse.percentUsed)) used)\(resetPart)\(pacePart)")
+                if let topupText = muse.topupTokensLeftText {
+                    lines.append("Muse Additional Tokens: \(topupText)")
+                }
             }
         }
         if viewModel.showGcpTab && (viewModel.stats.gcpTodayCost > 0 || viewModel.stats.gcpTotalCost > 0) {
@@ -142,6 +172,19 @@ public struct CompactMenuBarSlotData: Equatable {
         case muse
     }
 
+    public enum WindowBadge: String, Equatable {
+        case fiveHour = "5h"
+        case weekly = "7d"
+        case auto = "A"
+    }
+
+    public enum ModelBadge: String, Equatable {
+        case active = "A"
+        case gemini = "G"
+        case claude = "C"
+        case muse = "M"
+    }
+
     public let kind: Kind
     public let remainingFraction: Double
     public let displayPercent: Double
@@ -150,6 +193,8 @@ public struct CompactMenuBarSlotData: Equatable {
     public let resetShortText: String?
     public let accentColor: NSColor
     public let isIdle: Bool
+    public let windowBadge: WindowBadge?
+    public let modelBadge: ModelBadge?
 
     public init(
         kind: Kind = .antigravity,
@@ -159,7 +204,9 @@ public struct CompactMenuBarSlotData: Equatable {
         pacing: QuotaPacing? = nil,
         resetShortText: String? = nil,
         accentColor: NSColor = MenuBarPresentationResolver.healthyGreenColor,
-        isIdle: Bool = false
+        isIdle: Bool = false,
+        windowBadge: WindowBadge? = nil,
+        modelBadge: ModelBadge? = nil
     ) {
         self.kind = kind
         self.remainingFraction = max(0.0, min(1.0, remainingFraction))
@@ -169,6 +216,8 @@ public struct CompactMenuBarSlotData: Equatable {
         self.resetShortText = resetShortText
         self.accentColor = accentColor
         self.isIdle = isIdle
+        self.windowBadge = windowBadge
+        self.modelBadge = modelBadge
     }
 }
 
@@ -330,6 +379,22 @@ public enum MenuBarPresentationResolver {
             return NSFont(descriptor: monoDesc, size: 8.5) ?? NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .bold)
         }
         return NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .bold)
+    }()
+
+    public static let compactBadgeFont: NSFont = {
+        let baseDesc = NSFont.systemFont(ofSize: 7.0, weight: .bold).fontDescriptor.withDesign(.rounded)
+        if let baseDesc {
+            let monoDesc = baseDesc.addingAttributes([
+                .featureSettings: [
+                    [
+                        NSFontDescriptor.FeatureKey.typeIdentifier: kNumberSpacingType,
+                        NSFontDescriptor.FeatureKey.selectorIdentifier: kMonospacedNumbersSelector
+                    ]
+                ]
+            ])
+            return NSFont(descriptor: monoDesc, size: 7.0) ?? NSFont.monospacedDigitSystemFont(ofSize: 7.0, weight: .bold)
+        }
+        return NSFont.monospacedDigitSystemFont(ofSize: 7.0, weight: .bold)
     }()
 
     public static func resolveQuotaText(
@@ -645,6 +710,52 @@ public enum MenuBarPresentationResolver {
 // MARK: - Menu Bar Drawing
 
 public enum AgyMenuBarRenderer {
+    public enum CompactRowGlyph: Equatable {
+        case agyChevron
+        case museIcon
+        case text(String)
+    }
+
+    public static func resolveCompactRowGlyphs(for slots: [CompactMenuBarSlotData]) -> [CompactRowGlyph] {
+        if slots.count == 2 && slots[0].kind == .antigravity && slots[1].kind == .antigravity {
+            let m0 = slots[0].modelBadge
+            let m1 = slots[1].modelBadge
+            let w0 = slots[0].windowBadge
+            let w1 = slots[1].windowBadge
+            if m0 == m1 {
+                if w0 != w1 {
+                    return [
+                        .text(w0?.rawValue ?? "5h"),
+                        .text(w1?.rawValue ?? "7d")
+                    ]
+                }
+                return slots.map { slot in
+                    slot.windowBadge.map { .text($0.rawValue) } ?? .agyChevron
+                }
+            } else {
+                if w0 == w1 {
+                    return [
+                        .text(m0?.rawValue ?? "A"),
+                        .text(m1?.rawValue ?? "A")
+                    ]
+                }
+                return slots.map { slot in
+                    let mStr = slot.modelBadge?.rawValue ?? "A"
+                    let wSuffix: String
+                    switch slot.windowBadge {
+                    case .fiveHour: wSuffix = "5"
+                    case .weekly: wSuffix = "w"
+                    case .auto, .none: wSuffix = ""
+                    }
+                    return .text("\(mStr)\(wSuffix)")
+                }
+            }
+        }
+        return slots.map { slot in
+            slot.kind == .muse ? .museIcon : .agyChevron
+        }
+    }
+
     private static var cachedAntigravityIcon: (key: String, image: NSImage)? = nil
     private static var cachedCompactIcon: (key: String, image: NSImage)? = nil
 
@@ -663,6 +774,7 @@ public enum AgyMenuBarRenderer {
         todayCost: Double? = nil
     ) -> NSImage {
         let activeSlots = Array(slots.prefix(2))
+        let rowGlyphs = resolveCompactRowGlyphs(for: activeSlots)
         let showBar = barsOnly || detail != .percentOnly
         let showPercent = !barsOnly
         let showTime = !barsOnly && detail == .barPercentAndTime
@@ -704,7 +816,9 @@ public enum AgyMenuBarRenderer {
             let dp = Int((s.displayPercent * 10.0).rounded())
             let pm = s.paceMarkerFraction.map { Int(($0 * 100.0).rounded()) } ?? -1
             let k = (s.kind == .muse) ? "m" : "a"
-            return "\(k)_\(rf)_\(dp)_\(pm)_\(s.resetShortText ?? "")_\(s.pacing?.status.hashValue ?? 0)"
+            let wb = s.windowBadge?.rawValue ?? ""
+            let mb = s.modelBadge?.rawValue ?? ""
+            return "\(k)_\(mb)_\(wb)_\(rf)_\(dp)_\(pm)_\(s.resetShortText ?? "")_\(s.pacing?.status.hashValue ?? 0)"
         }.joined(separator: "|")
         let cacheKey = "compact_\(barsOnly)_\(detail.rawValue)_\(includeIcons)_\(museIconStyle.rawValue)_\(colorByPacing)_\(slotKeys)_\(spendBadge?.text ?? "")_\(spendBadge?.icon.hashValue ?? 0)"
         if let cached = cachedCompactIcon, cached.key == cacheKey {
@@ -714,9 +828,19 @@ public enum AgyMenuBarRenderer {
         let h: CGFloat = 18.0
         let pctFont = MenuBarPresentationResolver.compactMenuBarFont
         let timeFont = MenuBarPresentationResolver.compactTimeFont
+        let badgeFont = MenuBarPresentationResolver.compactBadgeFont
         let spendFont = MenuBarPresentationResolver.menuBarFont
 
-        let iconColWidth: CGFloat = includeIcons ? 7.5 : 0.0
+        var maxBadgeWidth: CGFloat = 0.0
+        if includeIcons {
+            for glyph in rowGlyphs {
+                if case .text(let str) = glyph {
+                    let w = (str as NSString).size(withAttributes: [.font: badgeFont]).width
+                    maxBadgeWidth = max(maxBadgeWidth, ceil(w))
+                }
+            }
+        }
+        let iconColWidth: CGFloat = includeIcons ? max(7.5, maxBadgeWidth) : 0.0
         let iconGap: CGFloat = includeIcons ? 3.0 : 0.0
         let barWidth: CGFloat = barsOnly ? 20.0 : 20.0
         let barHeight: CGFloat = barsOnly ? 4.8 : 4.2
@@ -804,16 +928,25 @@ public enum AgyMenuBarRenderer {
                 )
 
                 if includeIcons {
-                    switch slot.kind {
-                    case .antigravity:
+                    switch rowGlyphs[idx] {
+                    case .agyChevron:
                         drawMiniAgyChevron(center: NSPoint(x: iconCenterX, y: cy), color: NSColor.labelColor.withAlphaComponent(0.90))
-                    case .muse:
+                    case .museIcon:
                         switch museIconStyle {
                         case .bear:
                             drawCuteBearHead(center: NSPoint(x: iconCenterX, y: cy), scale: 1.0)
                         case .letterM:
                             drawMuseMonogram(center: NSPoint(x: iconCenterX, y: cy), color: MenuBarPresentationResolver.museIndigoColor, scale: 1.05)
                         }
+                    case .text(let badgeText):
+                        let badgeAttrs: [NSAttributedString.Key: Any] = [
+                            .font: badgeFont,
+                            .foregroundColor: NSColor.labelColor.withAlphaComponent(0.84)
+                        ]
+                        let badgeSize = (badgeText as NSString).size(withAttributes: badgeAttrs)
+                        let drawX = iconCenterX - (badgeSize.width / 2.0)
+                        let drawY = cy - (badgeSize.height / 2.0) + 0.3
+                        badgeText.draw(at: NSPoint(x: drawX, y: drawY), withAttributes: badgeAttrs)
                     }
                 }
 
