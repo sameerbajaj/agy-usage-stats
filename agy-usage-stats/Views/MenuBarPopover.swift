@@ -77,13 +77,18 @@ public struct MenuBarPopover: View {
         .onAppear {
             viewModel.setup()
             Task {
-                await viewModel.refreshQuotaOnly(forceRefresh: false)
-                if viewModel.showMuseTracking {
-                    await viewModel.refreshMuseQuota(forceRefresh: false)
-                }
-                if viewModel.showGeminiWebTracking {
-                    await viewModel.refreshGeminiWebQuota(forceRefresh: false)
-                }
+                async let agyTask: Void = viewModel.refreshQuotaOnly(forceRefresh: false)
+                async let museTask: Void = {
+                    if viewModel.showMuseTracking {
+                        await viewModel.refreshMuseQuota(forceRefresh: false)
+                    }
+                }()
+                async let geminiWebTask: Void = {
+                    if viewModel.showGeminiWebTracking {
+                        await viewModel.refreshGeminiWebQuota(forceRefresh: false)
+                    }
+                }()
+                _ = await (agyTask, museTask, geminiWebTask)
             }
         }
     }
@@ -123,13 +128,18 @@ public struct MenuBarPopover: View {
                     } else {
                         Button {
                             Task {
-                                await viewModel.refresh()
-                                if viewModel.showMuseTracking {
-                                    await viewModel.refreshMuseQuota(forceRefresh: true)
-                                }
-                                if viewModel.showGeminiWebTracking {
-                                    await viewModel.refreshGeminiWebQuota(forceRefresh: true)
-                                }
+                                async let agyTask: Void = viewModel.refresh()
+                                async let museTask: Void = {
+                                    if viewModel.showMuseTracking {
+                                        await viewModel.refreshMuseQuota(forceRefresh: true)
+                                    }
+                                }()
+                                async let geminiWebTask: Void = {
+                                    if viewModel.showGeminiWebTracking {
+                                        await viewModel.refreshGeminiWebQuota(forceRefresh: true)
+                                    }
+                                }()
+                                _ = await (agyTask, museTask, geminiWebTask)
                             }
                         } label: {
                             Image(systemName: "arrow.clockwise")

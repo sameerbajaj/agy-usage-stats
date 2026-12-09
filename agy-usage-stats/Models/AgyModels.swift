@@ -1268,7 +1268,7 @@ nonisolated public struct GeminiWebWindowQuota: Codable, Equatable, Hashable, Se
     }
 
     public func normalizedForCurrentTime(now: Date = Date()) -> GeminiWebWindowQuota {
-        guard let resetsAt, resetsAt <= now, percentUsed > 0 else {
+        guard let resetsAt, resetsAt <= now else {
             return self
         }
         return GeminiWebWindowQuota(
@@ -1321,6 +1321,7 @@ nonisolated public struct GeminiWebQuotaInfo: Codable, Equatable, Hashable, Send
         if lower.contains("ultra") { return "ULTRA" }
         if lower.contains("pro") || lower.contains("advanced") { return "PRO" }
         if lower.contains("plus") { return "PLUS" }
+        if lower.contains("workspace") { return "WORK" }
         if lower.contains("free") { return "FREE" }
         return "WEB"
     }

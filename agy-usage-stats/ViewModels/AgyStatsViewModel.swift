@@ -240,6 +240,13 @@ public enum AccountTabItem: Identifiable, Equatable {
 
 @Observable
 public final class AgyStatsViewModel {
+    private static let isRunningTests: Bool = {
+        let env = ProcessInfo.processInfo.environment
+        return env["XCTestConfigurationFilePath"] != nil
+            || env["XCTestBundlePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }()
+
     private let userDefaults: UserDefaults
 
     // Persistent settings using UserDefaults stored properties
@@ -327,7 +334,7 @@ public final class AgyStatsViewModel {
     public var showMuseTracking: Bool {
         didSet {
             userDefaults.set(showMuseTracking, forKey: "agy_showMuseTracking")
-            if showMuseTracking {
+            if showMuseTracking && !Self.isRunningTests {
                 Task { await refreshMuseQuota(forceRefresh: false) }
             }
         }
@@ -342,7 +349,7 @@ public final class AgyStatsViewModel {
     public var showGeminiWebTracking: Bool {
         didSet {
             userDefaults.set(showGeminiWebTracking, forKey: "agy_showGeminiWebTracking")
-            if showGeminiWebTracking {
+            if showGeminiWebTracking && !Self.isRunningTests {
                 Task { await refreshGeminiWebQuota(forceRefresh: false) }
             }
         }
@@ -1991,13 +1998,18 @@ public final class AgyStatsViewModel {
         
         // Initial load
         Task {
-            await refresh()
-            if showMuseTracking {
-                await refreshMuseQuota(forceRefresh: false)
-            }
-            if showGeminiWebTracking {
-                await refreshGeminiWebQuota(forceRefresh: false)
-            }
+            async let agyTask: Void = refresh()
+            async let museTask: Void = {
+                if showMuseTracking {
+                    await refreshMuseQuota(forceRefresh: false)
+                }
+            }()
+            async let geminiWebTask: Void = {
+                if showGeminiWebTracking {
+                    await refreshGeminiWebQuota(forceRefresh: false)
+                }
+            }()
+            _ = await (agyTask, museTask, geminiWebTask)
             await checkForUpdates()
         }
     }
@@ -2018,19 +2030,24 @@ public final class AgyStatsViewModel {
         let interval = adaptivePollingInterval
         let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.refreshQuotaOnly()
-                if let self, self.showMuseTracking {
-                    let shouldPollMuse = self.lastMuseRefreshAt.map { Date().timeIntervalSince($0) >= 300.0 } ?? true
-                    if shouldPollMuse {
-                        await self.refreshMuseQuota(forceRefresh: false)
+                async let agyTask: Void? = self?.refreshQuotaOnly()
+                async let museTask: Void = {
+                    if let self, self.showMuseTracking {
+                        let shouldPollMuse = self.lastMuseRefreshAt.map { Date().timeIntervalSince($0) >= 300.0 } ?? true
+                        if shouldPollMuse {
+                            await self.refreshMuseQuota(forceRefresh: false)
+                        }
                     }
-                }
-                if let self, self.showGeminiWebTracking {
-                    let shouldPollGeminiWeb = self.lastGeminiWebRefreshAt.map { Date().timeIntervalSince($0) >= 300.0 } ?? true
-                    if shouldPollGeminiWeb {
-                        await self.refreshGeminiWebQuota(forceRefresh: false)
+                }()
+                async let geminiWebTask: Void = {
+                    if let self, self.showGeminiWebTracking {
+                        let shouldPollGeminiWeb = self.lastGeminiWebRefreshAt.map { Date().timeIntervalSince($0) >= 300.0 } ?? true
+                        if shouldPollGeminiWeb {
+                            await self.refreshGeminiWebQuota(forceRefresh: false)
+                        }
                     }
-                }
+                }()
+                _ = await (agyTask, museTask, geminiWebTask)
                 self?.scheduleAdaptiveQuotaPolling()
             }
         }

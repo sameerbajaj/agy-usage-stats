@@ -3678,20 +3678,20 @@ struct agy_usage_statsTests {
     // MARK: - Gemini Web (gemini.google.com) Usage Tests
 
     @Test func testGeminiWebTokenExtractionCookieMergeAndBatchExecuteParsing() {
-        // 1. WIZ_global_data token extraction
+        // 1. WIZ_global_data token extraction (planName is nil here; GraphQL subscriptionTier is authoritative)
         let sampleHtml = #"""
         <script>window.WIZ_global_data = {"SNlM0e":"AM_xsrf_token_123","cfb2h":"boq_assistant-bard-web-server_20261208.01_p0","FdrFJe":"-1234567890123456789","oPEP7c":"user@gmail.com"};</script>
-        <div>Google AI Ultra</div>
+        <div>Get 5x more usage with Google AI Ultra</div>
         """#
         let tokens = GeminiWebQuotaService.extractPageTokens(from: sampleHtml)
         #expect(tokens?.snlm0e == "AM_xsrf_token_123")
         #expect(tokens?.buildLabel == "boq_assistant-bard-web-server_20261208.01_p0")
         #expect(tokens?.sessionId == "-1234567890123456789")
         #expect(tokens?.accountEmail == "user@gmail.com")
-        #expect(tokens?.planName == "Gemini Ultra")
+        #expect(tokens?.planName == nil)
         #expect(GeminiWebQuotaService.extractPageTokens(from: "<html>no tokens</html>") == nil)
 
-        // 2. Manual cookie normalization & multi-domain cookie merging
+        // 2. Manual cookie normalization, multi-domain merge, & strict RFC 6265 JSON scoping
         #expect(GeminiWebQuotaService.normalizeManualCookieHeader("  Cookie: SID=abc; __Secure-1PSID=xyz  ") == "SID=abc; __Secure-1PSID=xyz")
         #expect(GeminiWebQuotaService.normalizeManualCookieHeader("   ") == nil)
         let merged = GeminiWebQuotaService.mergeCookieHeaders([
@@ -3700,14 +3700,51 @@ struct agy_usage_statsTests {
         ])
         #expect(merged == "SID=override2; __Secure-1PSID=psid1; NID=nid2")
 
-        // 3. batchexecute qpEbW response parsing (5h + weekly, fractional vs integer percent, reset-distance cross-check)
+        let jsonCookies = #"""
+        [
+          {"name":"SID","value":"root_sid","domain":".google.com","path":"/","secure":false},
+          {"name":"__Host-1PLSID","value":"acct_lsid","domain":"accounts.google.com","path":"/","secure":true},
+          {"name":"GMAIL_AT","value":"gmail_secret","domain":"mail.google.com","path":"/","secure":true},
+          {"name":"SNID","value":"verify_only","domain":".google.com","path":"/verify","secure":true},
+          {"name":"OSID","value":"mail_osid","domain":"mail.google.com","path":"/","secure":true},
+          {"name":"OSID","value":"gemini_osid","domain":"gemini.google.com","path":"/","secure":true},
+          {"name":"_ga","value":"ga_dot","domain":".gemini.google.com","path":"/","secure":false},
+          {"name":"SID","value":"gemini_sid_override","domain":"gemini.google.com","path":"/","secure":true}
+        ]
+        """#.data(using: .utf8)!
+        let scoped = GeminiWebQuotaService.buildScopedCookieHeader(fromJSON: jsonCookies, requestPath: "/")
+        #expect(scoped != nil)
+        #expect(scoped!.contains("SID=gemini_sid_override"))
+        #expect(scoped!.contains("OSID=gemini_osid"))
+        #expect(scoped!.contains("_ga=ga_dot"))
+        #expect(!scoped!.contains("__Host-1PLSID"))
+        #expect(!scoped!.contains("GMAIL_AT"))
+        #expect(!scoped!.contains("SNID"))
+        #expect(!scoped!.contains("mail_osid"))
+        #expect(!scoped!.contains("root_sid"))
+
+        // 3. batchexecute qpEbW fallback response parsing (including live `null` mode and `[..., limit, remaining]`)
         let now = Date(timeIntervalSince1970: 1_796_000_000)
         let reset5hSec = Int(now.timeIntervalSince1970 + 3 * 3600 + 1800) // +3h 30m
         let resetWeeklySec = Int(now.timeIntervalSince1970 + 4 * 86400 + 2 * 3600) // +4d 2h
 
+        let liveLikeInner = "[[[[null,2],2,69,[\(reset5hSec),394355000],2400,739]],\"\"]"
+        let escapedLiveInner = liveLikeInner.replacingOccurrences(of: "\"", with: "\\\"")
+        let liveBatchBody = ")]}'\n\n160\n[[\"wrb.fr\",\"qpEbW\",\"\(escapedLiveInner)\",null,null,null,\"generic\"]]\n"
+        let liveParsed = GeminiWebQuotaService.parseBatchExecuteResponse(
+            liveBatchBody,
+            accountEmail: "user@gmail.com",
+            planName: "Gemini Pro",
+            now: now
+        )
+        #expect(liveParsed != nil)
+        #expect(abs((liveParsed?.fiveHour?.percentUsed ?? -1) - 69.0) < 0.001)
+        #expect(liveParsed?.fiveHour?.limit == 2400.0)
+        #expect(liveParsed?.fiveHour?.remaining == 739.0)
+
         // Intentionally swap unit numbers (2 for 5h, 1 for weekly) and include a non-compute row (action == 1)
         // to verify action==2 filtering and reset-distance classification.
-        let innerJson = "[[[[1,1,0],1,99,[\(reset5hSec),0]],[[1,2,0],2,0.38,[\(reset5hSec),0],62,100],[[1,2,0],1,24,[\(resetWeeklySec),0],76,100]]]"
+        let innerJson = "[[[[1,1,0],1,99,[\(reset5hSec),0]],[[1,2,0],2,0.38,[\(reset5hSec),0],100,62],[[1,2,0],1,24,[\(resetWeeklySec),0],100,76]]]"
         let escapedInner = innerJson.replacingOccurrences(of: "\"", with: "\\\"")
         let batchBody = ")]}'\n\n123\n[[\"wrb.fr\",\"qpEbW\",\"\(escapedInner)\",null,null,null,\"generic\"]]\n"
 
@@ -3729,13 +3766,22 @@ struct agy_usage_statsTests {
         #expect(parsed?.weekly?.compactCountdown(now: now) == "4d 2h")
         #expect(parsed?.weekly?.ultraCompactCountdown(now: now) == "4d")
 
-        // 4. Expired 5-hour window automatically normalizes to 0% used / 100% remaining while preserving future weekly
+        // 4. Expired window automatically clears resetsAt even when percentUsed == 0, while preserving future weekly
         let after5h = Date(timeIntervalSince1970: Double(reset5hSec) + 60)
         let normalized = parsed!.normalizedForCurrentTime(now: after5h)
         #expect(normalized.fiveHour?.percentUsed == 0.0)
         #expect(normalized.fiveHour?.remainingFraction == 1.0)
         #expect(normalized.fiveHour?.resetsAt == nil)
         #expect(abs((normalized.weekly?.percentUsed ?? -1) - 24.0) < 0.001)
+
+        let zeroExpired = GeminiWebWindowQuota(
+            percentUsed: 0.0,
+            resetsAt: Date(timeIntervalSince1970: Double(reset5hSec)),
+            remaining: 2400,
+            limit: 2400,
+            windowDuration: 5.0 * 3600.0
+        )
+        #expect(zeroExpired.normalizedForCurrentTime(now: after5h).resetsAt == nil)
 
         // 5. Persisted round-trip in isolated UserDefaults
         let suiteName = "test-gw-persist-\(UUID().uuidString)"
@@ -3744,6 +3790,139 @@ struct agy_usage_statsTests {
         GeminiWebQuotaService.savePersistedQuota(parsed!, userDefaults: isolatedDefaults)
         let loaded = GeminiWebQuotaService.loadPersistedQuota(userDefaults: isolatedDefaults, now: now)
         #expect(loaded == parsed)
+    }
+
+    @Test func testGeminiWebGraphQLParsingSignatureDiscoveryAndPersistence() {
+        let now = Date(timeIntervalSince1970: 1_796_779_728) // 2026-12-09T01:28:48Z
+        let realGraphQLBody = #"""
+        [{
+          "data": {
+            "viewer": {
+              "status": {
+                "featureGates": {"canSeeUsageLimits": true},
+                "accountAttributes": {
+                  "isDasherAccount": false,
+                  "isTier1ConsumerAccount": true,
+                  "isTier2ConsumerAccount": false,
+                  "isTierNeonConsumerAccount": false
+                }
+              },
+              "if_can_see_usage_limits": {
+                "rpcs": {
+                  "getUsageInfo": {
+                    "subscriptionTier": "TIER1",
+                    "pools": [
+                      {
+                        "poolType": "GXU_FIVE_HOURLY",
+                        "percentageUsed": 0.69,
+                        "remainingCredits": "740",
+                        "gxu": {"windowRefreshesAt": "2026-12-09T02:23:08.394355Z"}
+                      },
+                      {
+                        "poolType": "GXU_WEEKLY",
+                        "percentageUsed": 0.07791101,
+                        "remainingCredits": "44614",
+                        "gxu": {"windowRefreshesAt": "2026-12-15T13:23:08.394462Z"}
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "path": []
+        },
+        {"data": {"__typename": "ViewerRpcs"}, "path": ["viewer", "if_can_see_g1_interventions"]}]
+        """#
+
+        let outcome = GeminiWebQuotaService.parseGraphQLUsageResponse(
+            realGraphQLBody,
+            accountEmail: "sam@gmail.com",
+            now: now
+        )
+        guard case .quota(let info) = outcome else {
+            Issue.record("Expected .quota outcome, got \(outcome)")
+            return
+        }
+        #expect(info.accountEmail == "sam@gmail.com")
+        #expect(info.planName == "Gemini Pro")
+        #expect(info.shortPlanBadge == "PRO")
+        #expect(abs((info.fiveHour?.percentUsed ?? -1) - 69.0) < 0.001)
+        #expect(info.fiveHour?.remaining == 740.0)
+        #expect(info.fiveHour?.resetsAt != nil)
+        #expect(abs((info.weekly?.percentUsed ?? -1) - 7.791101) < 0.0001)
+        #expect(info.weekly?.remaining == 44614.0)
+        #expect(info.weekly?.resetsAt != nil)
+
+        // Tier variants & 1.0 == 100% used
+        let ultraBody = #"""
+        {"data":{"viewer":{"status":{"featureGates":{"canSeeUsageLimits":true},"accountAttributes":{}},"if_can_see_usage_limits":{"rpcs":{"getUsageInfo":{"subscriptionTier":"TIER_NEON","pools":[{"poolType":"GXU_FIVE_HOURLY","percentageUsed":1.0,"remainingCredits":"0","gxu":{"windowRefreshesAt":"2026-12-09T04:00:00Z"}}],"useOverageAiCredits":false}}}}}}
+        """#
+        let ultra = GeminiWebQuotaService.parseGraphQLUsageQuota(ultraBody, now: now)
+        #expect(ultra?.planName == "Gemini Ultra")
+        #expect(ultra?.shortPlanBadge == "ULTRA")
+        #expect(ultra?.fiveHour?.percentUsed == 100.0)
+        #expect(ultra?.fiveHour?.remainingFraction == 0.0)
+
+        let plusBody = ultraBody.replacingOccurrences(of: "TIER_NEON", with: "TIER_HELIUM")
+        let plus = GeminiWebQuotaService.parseGraphQLUsageQuota(plusBody, now: now)
+        #expect(plus?.planName == "Gemini Plus")
+        #expect(plus?.shortPlanBadge == "PLUS")
+
+        let workspaceBody = #"""
+        {"data":{"viewer":{"status":{"featureGates":{"canSeeUsageLimits":true},"accountAttributes":{"isDasherAccount":true}},"if_can_see_usage_limits":{"rpcs":{"getUsageInfo":{"subscriptionTier":"UNKNOWN","pools":[{"poolType":"GXU_WEEKLY","percentageUsed":0.25,"remainingCredits":"100","gxu":{"windowRefreshesAt":"2026-12-12T00:00:00Z"}}]}}}}}}
+        """#
+        let workspace = GeminiWebQuotaService.parseGraphQLUsageQuota(workspaceBody, now: now)
+        #expect(workspace?.planName == "Google Workspace")
+        #expect(workspace?.shortPlanBadge == "WORK")
+
+        // Disabled gate, UNAUTHENTICATED, and VALIDATION_ERROR
+        let disabledBody = #"""
+        {"data":{"viewer":{"status":{"featureGates":{"canSeeUsageLimits":false},"accountAttributes":{}},"if_can_see_usage_limits":null}}}
+        """#
+        if case .unavailable = GeminiWebQuotaService.parseGraphQLUsageResponse(disabledBody, now: now) {
+            // expected
+        } else {
+            Issue.record("Expected .unavailable for canSeeUsageLimits == false")
+        }
+
+        let unauthBody = #"""
+        [{"data":null,"errors":[{"message":"Auth required","extensions":{"status":{"code":16,"status":"UNAUTHENTICATED"}}}]}]
+        """#
+        #expect(GeminiWebQuotaService.parseGraphQLUsageResponse(unauthBody, now: now) == .signedOut)
+
+        let validationErrBody = #"""
+        [{"data":null,"errors":[{"message":"no value for non-null variable","errorType":"VALIDATION_ERROR"}]}]
+        """#
+        #expect(GeminiWebQuotaService.parseGraphQLUsageResponse(validationErrBody, now: now) == .needsSignatureRediscovery)
+
+        // UsagePageQuery JS bundle & signature discovery
+        let usageHtml = #"""
+        <script type="module" src="https://www.gstatic.com/bg3/boq-bard-web/islands/assets/usage-BzMWOouY.js"></script>
+        """#
+        #expect(GeminiWebQuotaService.extractUsageBundleURL(from: usageHtml) == "https://www.gstatic.com/bg3/boq-bard-web/islands/assets/usage-BzMWOouY.js")
+
+        let usageJs = #"""
+        import{r as d}from"./shared-5d031b2f-BZ4fKxoo.js";import{i as f}from"./shared-c647e33d-C4y_bRsJ.js";import{r as d2}from"./shared-5d031b2f-BZ4fKxoo.js";
+        """#
+        #expect(GeminiWebQuotaService.extractSharedChunkNames(from: usageJs) == [
+            "shared-5d031b2f-BZ4fKxoo.js",
+            "shared-c647e33d-C4y_bRsJ.js"
+        ])
+
+        let sharedChunkJs = #"""
+        var h={kind:`PreloadableConcreteRequest`,params:{id:`2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=`,metadata:{},name:`UsagePageQuery`,operationKind:`query`,text:null}};
+        """#
+        #expect(GeminiWebQuotaService.extractUsagePageQuerySignature(from: sharedChunkJs) == "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=")
+
+        // Query signature UserDefaults round-trip
+        let sigSuite = "test-gw-sig-\(UUID().uuidString)"
+        let sigDefaults = UserDefaults(suiteName: sigSuite)!
+        defer { sigDefaults.removePersistentDomain(forName: sigSuite) }
+        GeminiWebQuotaService.saveQuerySignature("2/testSig==", userDefaults: sigDefaults)
+        #expect(GeminiWebQuotaService.loadQuerySignature(userDefaults: sigDefaults) == "2/testSig==")
+        GeminiWebQuotaService.saveQuerySignature(nil, userDefaults: sigDefaults)
+        #expect(GeminiWebQuotaService.loadQuerySignature(userDefaults: sigDefaults) == nil)
     }
 
     @Test func testGeminiWebTabSlotsSmartGlyphsAndMenuBarRendering() {

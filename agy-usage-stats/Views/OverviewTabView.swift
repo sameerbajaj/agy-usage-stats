@@ -1602,6 +1602,16 @@ public struct OverviewTabView: View {
                                 .foregroundStyle(theme.claudeAccent)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
+                    } else if case .missingSession(let msg) = viewModel.geminiWebFetchStatus {
+                        HStack(spacing: 5) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(theme.claudeAccent)
+                            Text(msg)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(theme.claudeAccent)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     } else if case .error(let msg) = viewModel.geminiWebFetchStatus {
                         HStack(spacing: 5) {
                             Image(systemName: "exclamationmark.circle")
@@ -1752,13 +1762,12 @@ public struct OverviewTabView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
 
-                    if let countdown = window.compactCountdown() {
-                        Text(countdown)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(theme.textPrimary)
-                            .frame(width: 66, alignment: .trailing)
-                            .lineLimit(1)
-                    }
+                    let countdownText = window.compactCountdown() ?? (window.percentUsed <= 0.05 ? "Ready" : "—")
+                    Text(countdownText)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(window.compactCountdown() != nil ? theme.textPrimary : theme.textTertiary)
+                        .frame(width: 66, alignment: .trailing)
+                        .lineLimit(1)
                 }
 
                 if let pacing {

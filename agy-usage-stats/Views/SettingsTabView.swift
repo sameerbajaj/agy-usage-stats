@@ -420,7 +420,11 @@ struct SettingsTabView: View {
                     if viewModel.compactTopSlot == .museWeekly && viewModel.museQuota == nil {
                         return "Connect Muse in Accounts tab"
                     }
-                    if (viewModel.compactTopSlot == .geminiWebFiveHour || viewModel.compactTopSlot == .geminiWebWeekly) && viewModel.geminiWebQuota == nil {
+                    let gw = viewModel.geminiWebQuota?.normalizedForCurrentTime()
+                    if viewModel.compactTopSlot == .geminiWebFiveHour && gw?.fiveHour == nil {
+                        return "Connect Gemini Web in Accounts tab"
+                    }
+                    if viewModel.compactTopSlot == .geminiWebWeekly && gw?.weekly == nil {
                         return "Connect Gemini Web in Accounts tab"
                     }
                     return nil
@@ -459,7 +463,11 @@ struct SettingsTabView: View {
                     if viewModel.compactBottomSlot == .museWeekly && viewModel.museQuota == nil {
                         return "Connect Muse in Accounts tab"
                     }
-                    if (viewModel.compactBottomSlot == .geminiWebFiveHour || viewModel.compactBottomSlot == .geminiWebWeekly) && viewModel.geminiWebQuota == nil {
+                    let gw = viewModel.geminiWebQuota?.normalizedForCurrentTime()
+                    if viewModel.compactBottomSlot == .geminiWebFiveHour && gw?.fiveHour == nil {
+                        return "Connect Gemini Web in Accounts tab"
+                    }
+                    if viewModel.compactBottomSlot == .geminiWebWeekly && gw?.weekly == nil {
                         return "Connect Gemini Web in Accounts tab"
                     }
                     return nil
@@ -787,7 +795,7 @@ struct SettingsTabView: View {
                         Text("Track Gemini Web Usage")
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(theme.textPrimary.opacity(0.9))
-                        if viewModel.showGeminiWebTracking, let gw = viewModel.geminiWebQuota {
+                        if viewModel.showGeminiWebTracking, let gw = viewModel.geminiWebQuota?.normalizedForCurrentTime() {
                             let pillParts: [String] = [
                                 gw.fiveHour.map { "5h \(QuotaPacing.formatSmartPercent($0.remainingPercent))" },
                                 gw.weekly.map { "7d \(QuotaPacing.formatSmartPercent($0.remainingPercent))" }
@@ -954,7 +962,7 @@ struct SettingsTabView: View {
     private var geminiWebStatusCaption: String {
         switch viewModel.geminiWebFetchStatus {
         case .connected:
-            if let gw = viewModel.geminiWebQuota, let cd = gw.primaryWindow?.compactCountdown() {
+            if let gw = viewModel.geminiWebQuota?.normalizedForCurrentTime(), let cd = gw.primaryWindow?.compactCountdown() {
                 return "Connected · resets in \(cd)"
             }
             return "Connected to gemini.google.com"

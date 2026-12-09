@@ -3,10 +3,11 @@
 //  agy-usage-stats
 //
 //  Fetches live 5-hour and weekly compute-based usage limits from Gemini Web
-//  (https://gemini.google.com/usage) via Google's internal BardFrontendService.CheckGeminiQuota
-//  batchexecute RPC (`qpEbW`), with automatic WIZ_global_data token extraction (`SNlM0e`, `cfb2h`,
-//  `FdrFJe`) and automatic browser session cookie resolution via `agentcookie` (plus optional
-//  manual Cookie header override).
+//  (https://gemini.google.com/usage) via Gemini Web's UsagePageQuery GraphQL endpoint
+//  (`/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery`), with automatic
+//  XSRF token acquisition (`/_/BardChatUi/graphql/xsrfToken` or WIZ_global_data `SNlM0e`),
+//  automatic querySignature rediscovery from gstatic JS islands, fixed `qpEbW` fallback,
+//  and strict RFC 6265 scoped browser session cookie resolution via `agentcookie`.
 //
 
 import Foundation
@@ -44,6 +45,36 @@ nonisolated public enum GeminiWebQuotaService {
         }
     }
 
+    public struct AgentCookieRecord: Decodable, Equatable, Sendable {
+        public let name: String
+        public let value: String
+        public let domain: String
+        public let path: String?
+        public let secure: Bool?
+
+        public init(
+            name: String,
+            value: String,
+            domain: String,
+            path: String? = "/",
+            secure: Bool? = true
+        ) {
+            self.name = name
+            self.value = value
+            self.domain = domain
+            self.path = path
+            self.secure = secure
+        }
+    }
+
+    public enum GraphQLParseOutcome: Equatable, Sendable {
+        case quota(GeminiWebQuotaInfo)
+        case signedOut
+        case needsSignatureRediscovery
+        case unavailable(String)
+        case invalidFormat
+    }
+
     private struct CachedFetch {
         let result: FetchResult
         let timestamp: Date
@@ -59,6 +90,11 @@ nonisolated public enum GeminiWebQuotaService {
         let timestamp: Date
     }
 
+    private struct CachedXsrf {
+        let token: String
+        let timestamp: Date
+    }
+
     private final class NoAuthRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         func urlSession(
             _ session: URLSession,
@@ -68,9 +104,14 @@ nonisolated public enum GeminiWebQuotaService {
             completionHandler: @escaping (URLRequest?) -> Void
         ) {
             // Allow same-origin redirects within gemini.google.com (e.g. / -> /app),
-            // but block redirects to accounts.google.com / consent so expired sessions are detected cleanly.
+            // preserving Cookie header, and block cross-host redirects to accounts.google.com / consent.
             if let host = request.url?.host?.lowercased(), host == "gemini.google.com" {
-                completionHandler(request)
+                var redirected = request
+                if redirected.value(forHTTPHeaderField: "Cookie") == nil,
+                   let originalCookie = task.originalRequest?.value(forHTTPHeaderField: "Cookie") {
+                    redirected.setValue(originalCookie, forHTTPHeaderField: "Cookie")
+                }
+                completionHandler(redirected)
             } else {
                 completionHandler(nil)
             }
@@ -79,9 +120,11 @@ nonisolated public enum GeminiWebQuotaService {
 
     private static let origin = "https://gemini.google.com"
     private static let rpcId = "qpEbW"
+    private static let defaultSeedQuerySignature = "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg="
     private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 
     private static let persistedQuotaDefaultsKey = "agy_lastKnownGeminiWebQuota"
+    private static let querySignatureDefaultsKey = "agy_geminiWebQuerySignature"
 
     private static let fetchCacheTTL: TimeInterval = 60.0
     private static let autoCookieCacheTTL: TimeInterval = 1800.0 // 30 minutes
@@ -91,6 +134,8 @@ nonisolated public enum GeminiWebQuotaService {
     private static var cachedFetch: CachedFetch? = nil
     private static var cachedAutoCookie: CachedCookie? = nil
     private static var cachedPageTokens: CachedTokens? = nil
+    private static var cachedXsrfToken: CachedXsrf? = nil
+    private static var cachedAccountEmail: String? = nil
     private static var cachedDefaultPersistedQuota: GeminiWebQuotaInfo? = nil
     private static var hasLoadedDefaultPersistedQuota = false
 
@@ -129,8 +174,10 @@ nonisolated public enum GeminiWebQuotaService {
         lock.withLock {
             cachedFetch = nil
             cachedPageTokens = nil
+            cachedXsrfToken = nil
             if clearCookie {
                 cachedAutoCookie = nil
+                cachedAccountEmail = nil
             }
         }
     }
@@ -170,6 +217,23 @@ nonisolated public enum GeminiWebQuotaService {
         return decoded.normalizedForCurrentTime(now: now)
     }
 
+    public static func saveQuerySignature(_ signature: String?, userDefaults: UserDefaults = defaultStore) {
+        if let signature, !signature.isEmpty {
+            userDefaults.set(signature, forKey: querySignatureDefaultsKey)
+        } else {
+            userDefaults.removeObject(forKey: querySignatureDefaultsKey)
+        }
+    }
+
+    public static func loadQuerySignature(userDefaults: UserDefaults = defaultStore) -> String? {
+        guard let raw = userDefaults.string(forKey: querySignatureDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
     public static func normalizeManualCookieHeader(_ raw: String?) -> String? {
         guard var trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
@@ -198,6 +262,79 @@ nonisolated public enum GeminiWebQuotaService {
                 }
                 valuesByName[name] = value
             }
+        }
+
+        let joined = orderedNames.compactMap { name -> String? in
+            guard let val = valuesByName[name] else { return nil }
+            return "\(name)=\(val)"
+        }.joined(separator: "; ")
+
+        return joined.isEmpty ? nil : joined
+    }
+
+    /// Filters `agentcookie --json` records strictly using RFC 6265 domain & path scoping for `gemini.google.com`.
+    public static func buildScopedCookieHeader(fromJSON jsonData: Data, requestPath: String = "/") -> String? {
+        guard let records = try? JSONDecoder().decode([AgentCookieRecord].self, from: jsonData) else {
+            return nil
+        }
+        let normalizedReqPath = requestPath.isEmpty ? "/" : requestPath
+
+        func domainRank(_ domain: String) -> Int? {
+            switch domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case ".google.com", "google.com":
+                return 0
+            case ".gemini.google.com":
+                return 1
+            case "gemini.google.com":
+                return 2
+            default:
+                return nil
+            }
+        }
+
+        func pathMatches(cookiePath rawPath: String?, reqPath: String) -> (matches: Bool, length: Int) {
+            let trimmed = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let cp = trimmed.isEmpty ? "/" : trimmed
+            if cp == "/" {
+                return (true, 1)
+            }
+            if reqPath == cp {
+                return (true, cp.count)
+            }
+            let prefix = cp.hasSuffix("/") ? cp : cp + "/"
+            if reqPath.hasPrefix(prefix) {
+                return (true, cp.count)
+            }
+            return (false, 0)
+        }
+
+        var matching: [(rank: Int, pathLen: Int, name: String, value: String)] = []
+        for rec in records {
+            let cleanName = rec.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanName.isEmpty,
+                  let rank = domainRank(rec.domain) else {
+                continue
+            }
+            let pm = pathMatches(cookiePath: rec.path, reqPath: normalizedReqPath)
+            guard pm.matches else { continue }
+            matching.append((rank: rank, pathLen: pm.length, name: cleanName, value: rec.value))
+        }
+
+        guard !matching.isEmpty else { return nil }
+
+        // Sort so less-specific cookies come first and more-specific (host/path) cookies override.
+        let sorted = matching.sorted { lhs, rhs in
+            if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+            return lhs.pathLen < rhs.pathLen
+        }
+
+        var orderedNames: [String] = []
+        var valuesByName: [String: String] = [:]
+        for item in sorted {
+            if valuesByName[item.name] == nil {
+                orderedNames.append(item.name)
+            }
+            valuesByName[item.name] = item.value
         }
 
         let joined = orderedNames.compactMap { name -> String? in
@@ -250,7 +387,12 @@ nonisolated public enum GeminiWebQuotaService {
         var attempt = 0
         while attempt < 2 {
             attempt += 1
-            let outcome = await executeQuotaFetch(cookie: cookieHeader, forceTokenRefresh: forceRefresh || attempt > 1, now: now)
+            let outcome = await executeQuotaFetch(
+                cookie: cookieHeader,
+                forceTokenRefresh: forceRefresh || attempt > 1,
+                persistedEmail: persistedFallback?.accountEmail,
+                userDefaults: userDefaults
+            )
             switch outcome {
             case .success(let quota):
                 savePersistedQuota(quota, userDefaults: userDefaults)
@@ -259,9 +401,15 @@ nonisolated public enum GeminiWebQuotaService {
                 return res
 
             case .signedOut:
-                lock.withLock { cachedPageTokens = nil }
+                lock.withLock {
+                    cachedPageTokens = nil
+                    cachedXsrfToken = nil
+                }
                 if !usingManualCookie && attempt == 1 {
-                    lock.withLock { cachedAutoCookie = nil }
+                    lock.withLock {
+                        cachedAutoCookie = nil
+                        cachedAccountEmail = nil
+                    }
                     if let refreshed = await resolveCookieHeader(manualHeader: nil, forceRefresh: true),
                        refreshed != cookieHeader {
                         cookieHeader = refreshed
@@ -296,28 +444,67 @@ nonisolated public enum GeminiWebQuotaService {
         case failure(String)
     }
 
+    private enum XsrfResult {
+        case token(String)
+        case signedOut
+        case error(String)
+    }
+
     private static func executeQuotaFetch(
         cookie: String,
         forceTokenRefresh: Bool,
-        now: Date
+        persistedEmail: String?,
+        userDefaults: UserDefaults
     ) async -> InternalOutcome {
-        var tokens: PageTokens? = nil
+        var xsrfToken: String? = nil
+        var accountEmail: String? = lock.withLock { cachedAccountEmail } ?? persistedEmail
+        var pageTokens: PageTokens? = nil
+        var pageHTML: String? = nil
+
         if !forceTokenRefresh {
-            tokens = lock.withLock { () -> PageTokens? in
-                guard let entry = cachedPageTokens,
-                      now.timeIntervalSince(entry.timestamp) < pageTokensCacheTTL else {
-                    return nil
-                }
-                return entry.tokens
+            let cached = lock.withLock { () -> (xsrf: String?, tokens: PageTokens?) in
+                let now = Date()
+                let x = cachedXsrfToken.flatMap { now.timeIntervalSince($0.timestamp) < pageTokensCacheTTL ? $0.token : nil }
+                let t = cachedPageTokens.flatMap { now.timeIntervalSince($0.timestamp) < pageTokensCacheTTL ? $0.tokens : nil }
+                return (x, t)
+            }
+            xsrfToken = cached.xsrf
+            pageTokens = cached.tokens
+            if accountEmail == nil {
+                accountEmail = pageTokens?.accountEmail
             }
         }
 
-        if tokens == nil {
+        // If we need email metadata (first sync) or forced token refresh, load /usage once
+        // to capture SNlM0e + oPEP7c email + HTML (for potential querySignature rediscovery).
+        if xsrfToken == nil && (forceTokenRefresh || accountEmail == nil) {
             switch await fetchPageTokens(cookie: cookie) {
-            case .tokens(let fresh):
-                tokens = fresh
+            case .tokens(let fresh, let html):
+                pageTokens = fresh
+                pageHTML = html
+                xsrfToken = fresh.snlm0e
+                if let email = fresh.accountEmail {
+                    accountEmail = email
+                }
+                let stamp = Date()
                 lock.withLock {
-                    cachedPageTokens = CachedTokens(tokens: fresh, timestamp: Date())
+                    cachedPageTokens = CachedTokens(tokens: fresh, timestamp: stamp)
+                    cachedXsrfToken = CachedXsrf(token: fresh.snlm0e, timestamp: stamp)
+                    if let email = fresh.accountEmail {
+                        cachedAccountEmail = email
+                    }
+                }
+            case .signedOut:
+                return .signedOut
+            case .error(let msg):
+                return .failure(msg)
+            }
+        } else if xsrfToken == nil {
+            switch await fetchXsrfToken(cookie: cookie) {
+            case .token(let freshXsrf):
+                xsrfToken = freshXsrf
+                lock.withLock {
+                    cachedXsrfToken = CachedXsrf(token: freshXsrf, timestamp: Date())
                 }
             case .signedOut:
                 return .signedOut
@@ -326,43 +513,153 @@ nonisolated public enum GeminiWebQuotaService {
             }
         }
 
-        guard let activeTokens = tokens else {
+        guard var activeXsrf = xsrfToken else {
             return .failure("Could not extract Gemini Web session tokens.")
         }
 
-        // Try standard CheckGeminiQuota (`qpEbW`) payloads.
-        let innerPayloads = ["[[1,2]]", "[[[1,2]]]"]
-        var lastError: String? = nil
+        // Primary transport: UsagePageQuery GraphQL
+        var querySignature = loadQuerySignature(userDefaults: userDefaults) ?? defaultSeedQuerySignature
+        var graphQLFailureMessage: String? = nil
+        var attemptedXsrfRetry = false
+        var attemptedSignatureRediscovery = false
 
-        for payload in innerPayloads {
-            guard let resp = await postBatchExecute(cookie: cookie, tokens: activeTokens, innerPayload: payload) else {
-                lastError = "Network request to gemini.google.com failed."
-                continue
+        graphQLLoop: while true {
+            guard let resp = await postGraphQLUsageQuery(
+                cookie: cookie,
+                xsrfToken: activeXsrf,
+                querySignature: querySignature
+            ) else {
+                graphQLFailureMessage = "Could not reach gemini.google.com."
+                break
             }
+
             if isSignedOut(resp) {
                 return .signedOut
             }
-            if resp.status == 400 && !forceTokenRefresh {
-                // XSRF token (`SNlM0e`) may have rotated; invalidate and retry once with fresh page tokens.
-                lock.withLock { cachedPageTokens = nil }
-                return await executeQuotaFetch(cookie: cookie, forceTokenRefresh: true, now: now)
+
+            if resp.status == 400 && !attemptedXsrfRetry {
+                attemptedXsrfRetry = true
+                lock.withLock {
+                    cachedXsrfToken = nil
+                    cachedPageTokens = nil
+                }
+                switch await fetchXsrfToken(cookie: cookie) {
+                case .token(let freshXsrf):
+                    activeXsrf = freshXsrf
+                    lock.withLock {
+                        cachedXsrfToken = CachedXsrf(token: freshXsrf, timestamp: Date())
+                    }
+                    continue graphQLLoop
+                case .signedOut:
+                    return .signedOut
+                case .error(let msg):
+                    graphQLFailureMessage = msg
+                    break graphQLLoop
+                }
             }
+
+            if (resp.status == 404 || resp.status == 400) && !attemptedSignatureRediscovery {
+                attemptedSignatureRediscovery = true
+                switch await discoverUsagePageQuerySignature(cookie: cookie, existingHTML: pageHTML) {
+                case .signature(let freshSig):
+                    querySignature = freshSig
+                    saveQuerySignature(freshSig, userDefaults: userDefaults)
+                    continue graphQLLoop
+                case .signedOut:
+                    return .signedOut
+                case .error(let msg):
+                    graphQLFailureMessage = msg
+                    break graphQLLoop
+                }
+            }
+
             guard resp.status == 200 else {
-                lastError = "gemini.google.com returned HTTP \(resp.status)."
-                continue
+                graphQLFailureMessage = "gemini.google.com returned HTTP \(resp.status)."
+                break
             }
-            if let parsed = parseBatchExecuteResponse(
-                resp.body,
-                accountEmail: activeTokens.accountEmail,
-                planName: activeTokens.planName,
-                now: now
-            ) {
+
+            let parseNow = Date()
+            switch parseGraphQLUsageResponse(resp.body, accountEmail: accountEmail, now: parseNow) {
+            case .quota(let parsed):
+                saveQuerySignature(querySignature, userDefaults: userDefaults)
                 return .success(parsed)
+
+            case .signedOut:
+                return .signedOut
+
+            case .needsSignatureRediscovery:
+                if !attemptedSignatureRediscovery {
+                    attemptedSignatureRediscovery = true
+                    switch await discoverUsagePageQuerySignature(cookie: cookie, existingHTML: pageHTML) {
+                    case .signature(let freshSig):
+                        querySignature = freshSig
+                        saveQuerySignature(freshSig, userDefaults: userDefaults)
+                        continue graphQLLoop
+                    case .signedOut:
+                        return .signedOut
+                    case .error(let msg):
+                        graphQLFailureMessage = msg
+                        break graphQLLoop
+                    }
+                }
+                graphQLFailureMessage = "Gemini Web usage query schema changed."
+                break graphQLLoop
+
+            case .unavailable(let msg):
+                graphQLFailureMessage = msg
+                break graphQLLoop
+
+            case .invalidFormat:
+                graphQLFailureMessage = "Unexpected gemini.google.com usage response format."
+                break graphQLLoop
             }
-            lastError = "Unexpected gemini.google.com quota response format."
         }
 
-        return .failure(lastError ?? "Could not read Gemini Web usage limits.")
+        // Secondary fallback: batchexecute CheckGeminiQuota (`qpEbW`)
+        if pageTokens == nil {
+            switch await fetchPageTokens(cookie: cookie) {
+            case .tokens(let fresh, _):
+                pageTokens = fresh
+                if let email = fresh.accountEmail {
+                    accountEmail = email
+                }
+                let stamp = Date()
+                lock.withLock {
+                    cachedPageTokens = CachedTokens(tokens: fresh, timestamp: stamp)
+                    cachedXsrfToken = CachedXsrf(token: fresh.snlm0e, timestamp: stamp)
+                    if let email = fresh.accountEmail {
+                        cachedAccountEmail = email
+                    }
+                }
+            case .signedOut:
+                return .signedOut
+            case .error(let msg):
+                return .failure(graphQLFailureMessage ?? msg)
+            }
+        }
+
+        if let activeTokens = pageTokens {
+            let innerPayloads = ["[[[1,2]]]", "[]"]
+            for payload in innerPayloads {
+                guard let resp = await postBatchExecute(cookie: cookie, tokens: activeTokens, innerPayload: payload) else {
+                    continue
+                }
+                if isSignedOut(resp) {
+                    return .signedOut
+                }
+                if resp.status == 200,
+                   let parsed = parseBatchExecuteResponse(
+                    resp.body,
+                    accountEmail: accountEmail ?? activeTokens.accountEmail,
+                    planName: activeTokens.planName,
+                    now: Date()
+                   ) {
+                    return .success(parsed)
+                }
+            }
+        }
+
+        return .failure(graphQLFailureMessage ?? "Could not read Gemini Web usage limits.")
     }
 
     private static func cacheResult(_ result: FetchResult, at date: Date) {
@@ -371,7 +668,7 @@ nonisolated public enum GeminiWebQuotaService {
         }
     }
 
-    // MARK: - HTTP & WIZ Token Discovery
+    // MARK: - HTTP & Token / Signature Discovery
 
     private struct HTTPResult {
         let status: Int
@@ -394,44 +691,200 @@ nonisolated public enum GeminiWebQuotaService {
     }
 
     private enum TokenDiscoveryResult {
-        case tokens(PageTokens)
+        case tokens(PageTokens, html: String)
         case signedOut
         case error(String)
     }
 
+    private enum SignatureDiscoveryResult {
+        case signature(String)
+        case signedOut
+        case error(String)
+    }
+
+    private static func fetchXsrfToken(cookie: String) async -> XsrfResult {
+        let urlString = "\(origin)/_/BardChatUi/graphql/xsrfToken"
+        guard let url = URL(string: urlString) else {
+            return .error("Invalid Gemini Web URL.")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue(cookie, forHTTPHeaderField: "Cookie")
+        req.setValue("text/plain", forHTTPHeaderField: "Accept")
+        req.setValue("1", forHTTPHeaderField: "X-Same-Domain")
+        req.setValue("\(origin)/usage", forHTTPHeaderField: "Referer")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+
+        guard let resp = await executeRequest(req) else {
+            return .error("Could not reach gemini.google.com.")
+        }
+        if isSignedOut(resp) {
+            return .signedOut
+        }
+        if resp.status == 200 {
+            let trimmed = resp.body.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return .signedOut
+            }
+            return .token(trimmed)
+        }
+        return .error("gemini.google.com returned HTTP \(resp.status).")
+    }
+
     private static func fetchPageTokens(cookie: String) async -> TokenDiscoveryResult {
+        var sawNetworkError = false
+        var lastHttpStatus: Int? = nil
+        var sawSignedOutHtml = false
+
         for path in ["/usage", "/app"] {
             guard let resp = await getURL("\(origin)\(path)", cookie: cookie) else {
+                sawNetworkError = true
                 continue
             }
             if isSignedOut(resp) {
                 return .signedOut
             }
-            if resp.status == 200, let tokens = extractPageTokens(from: resp.body) {
-                return .tokens(tokens)
+            if resp.status == 200 {
+                if let tokens = extractPageTokens(from: resp.body) {
+                    return .tokens(tokens, html: resp.body)
+                }
+                sawSignedOutHtml = true
+            } else {
+                lastHttpStatus = resp.status
             }
         }
-        return .signedOut
+
+        if sawSignedOutHtml {
+            return .signedOut
+        }
+        if let status = lastHttpStatus {
+            return .error("gemini.google.com returned HTTP \(status).")
+        }
+        if sawNetworkError {
+            return .error("Could not reach gemini.google.com.")
+        }
+        return .error("Could not read Gemini Web session tokens.")
     }
 
-    private static func getURL(_ urlString: String, cookie: String) async -> HTTPResult? {
+    private static func discoverUsagePageQuerySignature(cookie: String, existingHTML: String?) async -> SignatureDiscoveryResult {
+        let html: String
+        if let existingHTML, !existingHTML.isEmpty {
+            html = existingHTML
+        } else {
+            guard let page = await getURL("\(origin)/usage", cookie: cookie) else {
+                return .error("Could not reach gemini.google.com.")
+            }
+            if isSignedOut(page) {
+                return .signedOut
+            }
+            guard page.status == 200 else {
+                return .error("gemini.google.com returned HTTP \(page.status).")
+            }
+            html = page.body
+        }
+
+        guard let usageBundleURLString = extractUsageBundleURL(from: html),
+              let usageBundleURL = URL(string: usageBundleURLString) else {
+            return .error("Could not locate Gemini Web usage script.")
+        }
+
+        // Never send Google session cookies to gstatic.com.
+        guard let usageJS = await getURL(usageBundleURLString, cookie: nil, accept: "*/*"),
+              usageJS.status == 200 else {
+            return .error("Could not fetch Gemini Web usage script.")
+        }
+
+        if let direct = extractUsagePageQuerySignature(from: usageJS.body) {
+            return .signature(direct)
+        }
+
+        let baseDirURL = usageBundleURL.deletingLastPathComponent()
+        let chunkNames = Array(extractSharedChunkNames(from: usageJS.body).prefix(16))
+        guard !chunkNames.isEmpty else {
+            return .error("Could not find Gemini Web usage query signature.")
+        }
+
+        let chunkBodies = await fetchStaticChunksConcurrently(baseURL: baseDirURL, names: chunkNames)
+        for body in chunkBodies where !body.isEmpty {
+            if let sig = extractUsagePageQuerySignature(from: body) {
+                return .signature(sig)
+            }
+        }
+
+        return .error("Could not find Gemini Web usage query signature.")
+    }
+
+    private static func fetchStaticChunksConcurrently(baseURL: URL, names: [String]) async -> [String] {
+        await withTaskGroup(of: (Int, String).self) { group in
+            for (index, name) in names.enumerated() {
+                group.addTask {
+                    let urlString = baseURL.appendingPathComponent(name).absoluteString
+                    // Static chunks receive no session cookies.
+                    let resp = await getURL(urlString, cookie: nil, accept: "*/*")
+                    return (index, resp?.status == 200 ? (resp?.body ?? "") : "")
+                }
+            }
+            var ordered = Array(repeating: "", count: names.count)
+            for await (index, body) in group {
+                ordered[index] = body
+            }
+            return ordered
+        }
+    }
+
+    private static func getURL(
+        _ urlString: String,
+        cookie: String?,
+        accept: String = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    ) async -> HTTPResult? {
         guard let url = URL(string: urlString) else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
-        req.setValue(cookie, forHTTPHeaderField: "Cookie")
-        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        if let cookie {
+            req.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        req.setValue(accept, forHTTPHeaderField: "Accept")
         req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        return await executeRequest(req)
+    }
 
-        do {
-            let (data, response) = try await session.data(for: req)
-            guard let http = response as? HTTPURLResponse else { return nil }
-            let location = http.value(forHTTPHeaderField: "Location")
-            let body = String(data: data, encoding: .utf8) ?? ""
-            return HTTPResult(status: http.statusCode, location: location, body: body)
-        } catch {
+    private static func postGraphQLUsageQuery(
+        cookie: String,
+        xsrfToken: String,
+        querySignature: String
+    ) async -> HTTPResult? {
+        guard let url = URL(string: "\(origin)/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery") else {
             return nil
         }
+
+        let payload: [String: Any] = [
+            "querySignature": querySignature,
+            "variables": [
+                "includeUsageLimits": true,
+                "g1Request": ["entrypoints": []],
+                "workspaceRequest": ["recommendationsForSurfaceRequests": []]
+            ]
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            return nil
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = bodyData
+        req.setValue(cookie, forHTTPHeaderField: "Cookie")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(xsrfToken, forHTTPHeaderField: "X-Framework-XSRF-Token")
+        req.setValue(origin, forHTTPHeaderField: "Origin")
+        req.setValue("\(origin)/usage", forHTTPHeaderField: "Referer")
+        req.setValue("1", forHTTPHeaderField: "X-Same-Domain")
+        req.setValue("same-origin", forHTTPHeaderField: "Sec-Fetch-Site")
+        req.setValue("cors", forHTTPHeaderField: "Sec-Fetch-Mode")
+        req.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        return await executeRequest(req)
     }
 
     private static func postBatchExecute(
@@ -477,7 +930,10 @@ nonisolated public enum GeminiWebQuotaService {
         req.setValue("cors", forHTTPHeaderField: "Sec-Fetch-Mode")
         req.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        return await executeRequest(req)
+    }
 
+    private static func executeRequest(_ req: URLRequest) async -> HTTPResult? {
         do {
             let (data, response) = try await session.data(for: req)
             guard let http = response as? HTTPURLResponse else { return nil }
@@ -505,13 +961,12 @@ nonisolated public enum GeminiWebQuotaService {
         let bl = extractWizString(key: "cfb2h", from: html)
         let sid = extractWizString(key: "FdrFJe", from: html)
         let email = extractWizString(key: "oPEP7c", from: html)
-        let planName = detectPlanName(from: html)
         return PageTokens(
             snlm0e: snlm0e,
             buildLabel: bl,
             sessionId: sid,
             accountEmail: (email?.contains("@") == true) ? email : nil,
-            planName: planName
+            planName: nil
         )
     }
 
@@ -527,23 +982,270 @@ nonisolated public enum GeminiWebQuotaService {
         return ns.substring(with: match.range(at: 1))
     }
 
-    private static func detectPlanName(from html: String) -> String? {
-        let lower = html.lowercased()
-        if lower.contains("google ai ultra") || lower.contains("gemini ultra") {
-            return "Gemini Ultra"
+    public static func extractUsageBundleURL(from html: String) -> String? {
+        let pattern = #"https://www\.gstatic\.com/[^"'<>\\\s]+/usage-[A-Za-z0-9_.-]+\.js"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = html as NSString
+        guard let match = regex.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)) else {
+            return nil
         }
-        if lower.contains("google ai pro") || lower.contains("gemini advanced") {
-            return "Gemini Pro"
+        return ns.substring(with: match.range)
+    }
+
+    public static func extractSharedChunkNames(from jsText: String) -> [String] {
+        let pattern = #"\./(shared-[A-Za-z0-9_.-]+\.js)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let ns = jsText as NSString
+        let matches = regex.matches(in: jsText, range: NSRange(location: 0, length: ns.length))
+        var seen: Set<String> = []
+        var result: [String] = []
+        for match in matches where match.numberOfRanges > 1 {
+            let name = ns.substring(with: match.range(at: 1))
+            if seen.insert(name).inserted {
+                result.append(name)
+            }
         }
-        if lower.contains("google ai plus") {
-            return "Gemini Plus"
+        return result
+    }
+
+    public static func extractUsagePageQuerySignature(from jsText: String) -> String? {
+        let patterns = [
+            #"id\s*:\s*[`'"]([^`'"]+)[`'"]\s*,[^;]{0,250}?name\s*:\s*[`'"]UsagePageQuery[`'"]"#,
+            #"name\s*:\s*[`'"]UsagePageQuery[`'"]\s*,[^;]{0,250}?id\s*:\s*[`'"]([^`'"]+)[`'"]"#
+        ]
+        let ns = jsText as NSString
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            if let match = regex.firstMatch(in: jsText, range: NSRange(location: 0, length: ns.length)),
+               match.numberOfRanges > 1 {
+                let sig = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !sig.isEmpty {
+                    return sig
+                }
+            }
         }
         return nil
     }
 
+    public static func parseGraphQLUsageQuota(
+        _ body: String,
+        accountEmail: String? = nil,
+        now: Date = Date()
+    ) -> GeminiWebQuotaInfo? {
+        if case .quota(let info) = parseGraphQLUsageResponse(body, accountEmail: accountEmail, now: now) {
+            return info
+        }
+        return nil
+    }
+
+    public static func parseGraphQLUsageResponse(
+        _ body: String,
+        accountEmail: String? = nil,
+        now: Date = Date()
+    ) -> GraphQLParseOutcome {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned: String
+        if trimmed.hasPrefix(")]}'") {
+            cleaned = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            cleaned = trimmed
+        }
+
+        guard let data = cleaned.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) else {
+            return .invalidFormat
+        }
+
+        let chunks: [[String: Any]]
+        if let arr = json as? [[String: Any]] {
+            chunks = arr
+        } else if let obj = json as? [String: Any] {
+            chunks = [obj]
+        } else {
+            return .invalidFormat
+        }
+
+        var sawUnauthenticated = false
+        var sawValidationError = false
+        var usageLimitsDisabled = false
+        var viewerDict: [String: Any]? = nil
+
+        for chunk in chunks {
+            if let errors = chunk["errors"] as? [[String: Any]] {
+                for err in errors {
+                    let errorType = (err["errorType"] as? String)?.uppercased() ?? ""
+                    let message = (err["message"] as? String)?.lowercased() ?? ""
+                    let ext = err["extensions"] as? [String: Any]
+                    let statusObj = ext?["status"] as? [String: Any]
+                    let statusStr = (statusObj?["status"] as? String)?.uppercased() ?? ""
+                    let statusCode = toInt(statusObj?["code"])
+
+                    if statusStr == "UNAUTHENTICATED" || statusCode == 16 {
+                        sawUnauthenticated = true
+                    } else if errorType == "VALIDATION_ERROR"
+                                || message.contains("unknown query")
+                                || message.contains("persisted")
+                                || message.contains("query signature")
+                                || message.contains("non-null variable") {
+                        sawValidationError = true
+                    }
+                }
+            }
+
+            if let dataObj = chunk["data"] as? [String: Any],
+               let viewer = dataObj["viewer"] as? [String: Any] {
+                viewerDict = viewer
+            }
+        }
+
+        if sawUnauthenticated {
+            return .signedOut
+        }
+
+        guard let viewer = viewerDict else {
+            return sawValidationError ? .needsSignatureRediscovery : .invalidFormat
+        }
+
+        let statusDict = viewer["status"] as? [String: Any]
+        let featureGates = statusDict?["featureGates"] as? [String: Any]
+        if let canSee = featureGates?["canSeeUsageLimits"] as? Bool, !canSee {
+            usageLimitsDisabled = true
+        }
+        let accountAttributes = statusDict?["accountAttributes"] as? [String: Any]
+
+        let usageLimitsNode = viewer["if_can_see_usage_limits"] as? [String: Any]
+        let rpcs = (usageLimitsNode?["rpcs"] as? [String: Any]) ?? (viewer["rpcs"] as? [String: Any])
+        let getUsageInfo = rpcs?["getUsageInfo"] as? [String: Any]
+
+        let subscriptionTier = getUsageInfo?["subscriptionTier"] as? String
+        let planName = resolveGraphQLPlanName(
+            subscriptionTier: subscriptionTier,
+            accountAttributes: accountAttributes
+        )
+
+        guard let pools = getUsageInfo?["pools"] as? [[String: Any]] else {
+            if usageLimitsDisabled {
+                return .unavailable("Usage limits are not enabled for this Google account on gemini.google.com.")
+            }
+            return sawValidationError ? .needsSignatureRediscovery : .invalidFormat
+        }
+
+        var fiveHourWindow: GeminiWebWindowQuota? = nil
+        var weeklyWindow: GeminiWebWindowQuota? = nil
+
+        for pool in pools {
+            guard let poolType = (pool["poolType"] as? String)?.uppercased() else { continue }
+            guard let rawPercent = toDouble(pool["percentageUsed"]) else { continue }
+
+            // Live GraphQL emits `percentageUsed` in 0.0...1.0 (e.g. 0.69 -> 69%, 0.0779 -> 7.79%, 1.0 -> 100%).
+            let percentUsed: Double
+            if rawPercent <= 1.0 {
+                percentUsed = rawPercent * 100.0
+            } else {
+                percentUsed = rawPercent
+            }
+
+            let remaining = parseNumericStringOrNumber(pool["remainingCredits"])
+            let gxu = pool["gxu"] as? [String: Any]
+            let resetsAt = (gxu?["windowRefreshesAt"] as? String).flatMap { parseISO8601Date($0) }
+
+            switch poolType {
+            case "GXU_FIVE_HOURLY":
+                let window = GeminiWebWindowQuota(
+                    percentUsed: percentUsed,
+                    resetsAt: resetsAt,
+                    remaining: remaining,
+                    limit: nil,
+                    windowDuration: 5.0 * 3600.0
+                )
+                if fiveHourWindow == nil || window.percentUsed > fiveHourWindow!.percentUsed {
+                    fiveHourWindow = window
+                }
+
+            case "GXU_WEEKLY":
+                let window = GeminiWebWindowQuota(
+                    percentUsed: percentUsed,
+                    resetsAt: resetsAt,
+                    remaining: remaining,
+                    limit: nil,
+                    windowDuration: 7.0 * 86400.0
+                )
+                if weeklyWindow == nil || window.percentUsed > weeklyWindow!.percentUsed {
+                    weeklyWindow = window
+                }
+
+            default:
+                continue
+            }
+        }
+
+        if fiveHourWindow == nil && weeklyWindow == nil {
+            if usageLimitsDisabled {
+                return .unavailable("Usage limits are not enabled for this Google account on gemini.google.com.")
+            }
+            return .invalidFormat
+        }
+
+        let info = GeminiWebQuotaInfo(
+            accountEmail: accountEmail,
+            planName: planName,
+            fiveHour: fiveHourWindow?.normalizedForCurrentTime(now: now),
+            weekly: weeklyWindow?.normalizedForCurrentTime(now: now),
+            lastUpdated: now
+        )
+        return .quota(info)
+    }
+
+    private static func resolveGraphQLPlanName(
+        subscriptionTier: String?,
+        accountAttributes: [String: Any]?
+    ) -> String {
+        switch subscriptionTier?.uppercased() {
+        case "TIER1":
+            return "Gemini Pro"
+        case "TIER2", "TIER_NEON":
+            return "Gemini Ultra"
+        case "TIER_HELIUM":
+            return "Gemini Plus"
+        default:
+            break
+        }
+
+        if (accountAttributes?["isTier2ConsumerAccount"] as? Bool) == true
+            || (accountAttributes?["isTierNeonConsumerAccount"] as? Bool) == true {
+            return "Gemini Ultra"
+        }
+        if (accountAttributes?["isTier1ConsumerAccount"] as? Bool) == true {
+            return "Gemini Pro"
+        }
+        if (accountAttributes?["isDasherAccount"] as? Bool) == true {
+            return "Google Workspace"
+        }
+        return "Gemini Web"
+    }
+
+    private static func parseNumericStringOrNumber(_ value: Any?) -> Double? {
+        if let d = toDouble(value) {
+            return d
+        }
+        if let s = value as? String {
+            return Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
+    private static func parseISO8601Date(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let d = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(trimmed) {
+            return d
+        }
+        return try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(trimmed)
+    }
+
     private struct ParsedQuotaRow {
-        let mode: Int
-        let action: Int
+        let mode: Int?
+        let action: Int?
         let unit: Int?
         let percentUsed: Double
         let resetsAt: Date?
@@ -552,8 +1254,7 @@ nonisolated public enum GeminiWebQuotaService {
     }
 
     /// Parses a Google `batchexecute` response for `BardFrontendService.CheckGeminiQuota` (`qpEbW`).
-    /// Expected row shape: `[ [mode, action, ?], unit, percentUsed, [resetEpochSec, nanos], remaining?, limit? ]`
-    /// where `action == 2` identifies the compute-based 5-hour and weekly usage meters.
+    /// Live shape: `[ [ [mode|null, action, ...], unit, percentUsed, [resetEpochSec, nanos], limit?, remaining? ], ... ]`
     public static func parseBatchExecuteResponse(
         _ body: String,
         accountEmail: String? = nil,
@@ -598,8 +1299,8 @@ nonisolated public enum GeminiWebQuotaService {
 
         guard !allRows.isEmpty else { return nil }
 
-        // Prefer compute-based usage rows (`action == 2`); fall back to all valid rows if none are tagged action 2.
-        let computeRows = allRows.filter { $0.action == 2 }
+        // Prefer compute-based usage rows (`action == 2`) or headerless `[]` rows; fall back to all valid rows.
+        let computeRows = allRows.filter { $0.action == 2 || $0.action == nil }
         let candidates = computeRows.isEmpty ? allRows : computeRows
 
         var fiveHourWindow: GeminiWebWindowQuota? = nil
@@ -688,20 +1389,32 @@ nonisolated public enum GeminiWebQuotaService {
     }
 
     private static func tryParseQuotaRow(_ arr: [Any]) -> ParsedQuotaRow? {
-        // Expected shape: [ [mode, action, ...], unit, percentUsed, [resetEpochSec, nanos], remaining?, limit? ]
+        // Live shape: [ [mode|null, action, ...], unit, percentUsed, [resetEpochSec, nanos], limit?, remaining? ]
+        // Also supports `[]` payload response where `header` is `[]` and `unit == 2`.
         guard arr.count >= 4,
-              let header = arr[0] as? [Any],
-              header.count >= 2,
-              let mode = toInt(header[0]),
-              let action = toInt(header[1]) else {
+              let header = arr[0] as? [Any] else {
+            return nil
+        }
+
+        let mode: Int?
+        let action: Int?
+        if header.isEmpty {
+            mode = nil
+            action = nil
+        } else if header.count >= 2 {
+            mode = toInt(header[0])
+            action = toInt(header[1])
+            guard action != nil else { return nil }
+        } else {
             return nil
         }
 
         let unit = toInt(arr[1])
         let rawPercent = toDouble(arr[2])
         let resetsAt = parseTimestampArray(arr[3])
-        let remaining = arr.count > 4 ? toDouble(arr[4]) : nil
-        let limit = arr.count > 5 ? toDouble(arr[5]) : nil
+        // Live qpEbW ordering: arr[4] = limit (e.g. 2400), arr[5] = remaining (e.g. 739).
+        let limit = arr.count > 4 ? toDouble(arr[4]) : nil
+        let remaining = arr.count > 5 ? toDouble(arr[5]) : nil
 
         guard rawPercent != nil || (remaining != nil && limit != nil && (limit ?? 0) > 0) else {
             return nil
@@ -710,10 +1423,8 @@ nonisolated public enum GeminiWebQuotaService {
         let normalizedPercent: Double
         if let raw = rawPercent {
             if raw > 0.0 && raw < 1.0 {
-                // Fractional 0.0...1.0 representation (e.g. 0.32 -> 32%)
                 normalizedPercent = raw * 100.0
             } else if raw == 1.0, let rem = remaining, let lim = limit, lim > 0, rem <= 0 {
-                // Fractional 1.0 representing 100% used when remaining == 0
                 normalizedPercent = 100.0
             } else {
                 normalizedPercent = raw
@@ -791,18 +1502,45 @@ nonisolated public enum GeminiWebQuotaService {
             return nil
         }
 
-        // Fetch both root google.com auth cookies (__Secure-1PSID, SID, etc.) and gemini.google.com cookies.
-        async let googleCookies = runAgentCookieProcess(executablePath: executable, domain: "google.com")
-        async let geminiCookies = runAgentCookieProcess(executablePath: executable, domain: "gemini.google.com")
-        let parts = await [googleCookies, geminiCookies].compactMap { $0 }
-        guard let merged = mergeCookieHeaders(parts) else {
+        var scopedHeader: String? = nil
+
+        // Single JSON query for `google.com` covers both `.google.com` auth cookies and `gemini.google.com` cookies.
+        if let googleJson = await runAgentCookieProcessData(
+            executablePath: executable,
+            arguments: ["cookies", "--domain", "google.com", "--json"]
+        ) {
+            scopedHeader = buildScopedCookieHeader(fromJSON: googleJson, requestPath: "/")
+        }
+
+        if scopedHeader == nil,
+           let geminiJson = await runAgentCookieProcessData(
+            executablePath: executable,
+            arguments: ["cookies", "--domain", "gemini.google.com", "--json"]
+           ) {
+            scopedHeader = buildScopedCookieHeader(fromJSON: geminiJson, requestPath: "/")
+        }
+
+        // Last-resort fallback only on `gemini.google.com` plain-text (never plain-text `google.com`).
+        if scopedHeader == nil,
+           let rawData = await runAgentCookieProcessData(
+            executablePath: executable,
+            arguments: ["cookies", "--domain", "gemini.google.com"]
+           ),
+           let rawStr = String(data: rawData, encoding: .utf8) {
+            let cleaned = rawStr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty {
+                scopedHeader = mergeCookieHeaders([cleaned])
+            }
+        }
+
+        guard let resolved = scopedHeader else {
             return nil
         }
 
         lock.withLock {
-            cachedAutoCookie = CachedCookie(header: merged, timestamp: Date())
+            cachedAutoCookie = CachedCookie(header: resolved, timestamp: Date())
         }
-        return merged
+        return resolved
     }
 
     private static func findAgentCookieBinary() -> String? {
@@ -820,12 +1558,12 @@ nonisolated public enum GeminiWebQuotaService {
         return nil
     }
 
-    private static func runAgentCookieProcess(executablePath: String, domain: String) async -> String? {
+    private static func runAgentCookieProcessData(executablePath: String, arguments: [String]) async -> Data? {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: executablePath)
-                proc.arguments = ["cookies", "--domain", domain]
+                proc.arguments = arguments
 
                 let outPipe = Pipe()
                 let errPipe = Pipe()
@@ -850,13 +1588,11 @@ nonisolated public enum GeminiWebQuotaService {
                 proc.waitUntilExit()
                 watchdog.cancel()
 
-                guard proc.terminationStatus == 0,
-                      let raw = String(data: data, encoding: .utf8) else {
+                guard proc.terminationStatus == 0, !data.isEmpty else {
                     continuation.resume(returning: nil)
                     return
                 }
-                let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                continuation.resume(returning: cleaned.isEmpty ? nil : cleaned)
+                continuation.resume(returning: data)
             }
         }
     }
