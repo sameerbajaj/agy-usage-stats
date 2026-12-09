@@ -140,16 +140,18 @@ public enum MenuBarSlotSource: String, Codable, CaseIterable, Identifiable {
     case claudeFiveHour = "Claude (5h)"
     case claudeWeekly = "Claude (Weekly)"
     case museWeekly = "Muse (Weekly)"
+    case geminiWebFiveHour = "Gemini Web (5h)"
+    case geminiWebWeekly = "Gemini Web (Weekly)"
     case none = "Off"
 
     public var id: String { rawValue }
 
     public static var topSlotCases: [MenuBarSlotSource] {
-        [.geminiFiveHour, .geminiWeekly, .agyActiveFiveHour, .agyActiveWeekly, .agyActiveAuto, .claudeFiveHour, .claudeWeekly, .museWeekly]
+        [.geminiFiveHour, .geminiWeekly, .agyActiveFiveHour, .agyActiveWeekly, .agyActiveAuto, .claudeFiveHour, .claudeWeekly, .museWeekly, .geminiWebFiveHour, .geminiWebWeekly]
     }
 
     public static var bottomSlotCases: [MenuBarSlotSource] {
-        [.geminiWeekly, .geminiFiveHour, .museWeekly, .agyActiveWeekly, .agyActiveFiveHour, .agyActiveAuto, .claudeWeekly, .claudeFiveHour, .none]
+        [.geminiWeekly, .geminiFiveHour, .museWeekly, .geminiWebFiveHour, .geminiWebWeekly, .agyActiveWeekly, .agyActiveFiveHour, .agyActiveAuto, .claudeWeekly, .claudeFiveHour, .none]
     }
 }
 
@@ -216,6 +218,7 @@ public struct SubscriptionAccountSummary: Identifiable, Equatable {
 public enum AccountTabItem: Identifiable, Equatable {
     case subscription(email: String, label: String, tierBadge: String?, isActive: Bool)
     case muse
+    case geminiWeb
     case gcp(project: String)
     case all
 
@@ -225,6 +228,8 @@ public enum AccountTabItem: Identifiable, Equatable {
             return "sub:\(email.lowercased())"
         case .muse:
             return "muse"
+        case .geminiWeb:
+            return "gemini-web"
         case .gcp:
             return "gcp"
         case .all:
@@ -334,6 +339,15 @@ public final class AgyStatsViewModel {
         }
     }
 
+    public var showGeminiWebTracking: Bool {
+        didSet {
+            userDefaults.set(showGeminiWebTracking, forKey: "agy_showGeminiWebTracking")
+            if showGeminiWebTracking {
+                Task { await refreshGeminiWebQuota(forceRefresh: false) }
+            }
+        }
+    }
+
     public var showMenuBarPaceIndicator: Bool {
         didSet {
             userDefaults.set(showMenuBarPaceIndicator, forKey: "agy_showMenuBarPaceIndicator")
@@ -378,11 +392,20 @@ public final class AgyStatsViewModel {
         compactTopSlot == .museWeekly || compactBottomSlot == .museWeekly
     }
 
+    public var usesGeminiWebInCompactBars: Bool {
+        compactTopSlot == .geminiWebFiveHour || compactTopSlot == .geminiWebWeekly
+            || compactBottomSlot == .geminiWebFiveHour || compactBottomSlot == .geminiWebWeekly
+    }
+
     public func applyBarPreset(_ preset: MenuBarBarPreset) {
         compactTopSlot = preset.topSlot
         compactBottomSlot = preset.bottomSlot
         if (preset.topSlot == .museWeekly || preset.bottomSlot == .museWeekly) && !showMuseTracking {
             showMuseTracking = true
+        }
+        if (preset.topSlot == .geminiWebFiveHour || preset.topSlot == .geminiWebWeekly
+            || preset.bottomSlot == .geminiWebFiveHour || preset.bottomSlot == .geminiWebWeekly) && !showGeminiWebTracking {
+            showGeminiWebTracking = true
         }
     }
 
@@ -421,6 +444,17 @@ public final class AgyStatsViewModel {
     public var museFetchStatus: MuseFetchStatus = .idle
     public var isRefreshingMuse: Bool = false
     private var lastMuseRefreshAt: Date? = nil
+
+    public var geminiWebManualCookieHeader: String {
+        didSet {
+            userDefaults.set(geminiWebManualCookieHeader, forKey: "agy_geminiWebManualCookieHeader")
+        }
+    }
+
+    public var geminiWebQuota: GeminiWebQuotaInfo? = nil
+    public var geminiWebFetchStatus: GeminiWebFetchStatus = .idle
+    public var isRefreshingGeminiWeb: Bool = false
+    private var lastGeminiWebRefreshAt: Date? = nil
     
     public var selectedTheme: AppTheme {
         didSet {
@@ -881,6 +915,9 @@ public final class AgyStatsViewModel {
         if showMuseTracking {
             tabs.append(.muse)
         }
+        if showGeminiWebTracking {
+            tabs.append(.geminiWeb)
+        }
         if showGcpTab && (stats.gcpTotalCost > 0 || stats.gcpTodayCost > 0 || gcpCreditPool > 0 || stats.isGcpActive) {
             tabs.append(.gcp(project: stats.gcpProject ?? "clawdbot-485304"))
         }
@@ -1001,6 +1038,12 @@ public final class AgyStatsViewModel {
             self.showMuseInMenuBar = true
         }
 
+        if userDefaults.object(forKey: "agy_showGeminiWebTracking") != nil {
+            self.showGeminiWebTracking = userDefaults.bool(forKey: "agy_showGeminiWebTracking")
+        } else {
+            self.showGeminiWebTracking = true
+        }
+
         if userDefaults.object(forKey: "agy_showMenuBarPaceIndicator") != nil {
             self.showMenuBarPaceIndicator = userDefaults.bool(forKey: "agy_showMenuBarPaceIndicator")
         } else {
@@ -1062,6 +1105,7 @@ public final class AgyStatsViewModel {
         }
 
         self.museManualCookieHeader = userDefaults.string(forKey: "agy_museManualCookieHeader") ?? ""
+        self.geminiWebManualCookieHeader = userDefaults.string(forKey: "agy_geminiWebManualCookieHeader") ?? ""
         
         let savedTheme = userDefaults.string(forKey: "agy_selectedTheme")
         if let savedTheme, let theme = AppTheme(rawValue: savedTheme) {
@@ -1173,6 +1217,10 @@ public final class AgyStatsViewModel {
         if let persistedMuse = MuseQuotaService.loadPersistedQuota(userDefaults: userDefaults) {
             self.museQuota = persistedMuse
             self.museFetchStatus = .connected
+        }
+        if let persistedGeminiWeb = GeminiWebQuotaService.loadPersistedQuota(userDefaults: userDefaults) {
+            self.geminiWebQuota = persistedGeminiWeb
+            self.geminiWebFetchStatus = .connected
         }
         reconcileDismissedConsumerEmails()
     }
@@ -1663,6 +1711,28 @@ public final class AgyStatsViewModel {
                 modelBadge: .muse
             )
 
+        case .geminiWebFiveHour, .geminiWebWeekly:
+            guard showGeminiWebTracking, let gw = geminiWebQuota?.normalizedForCurrentTime(now: now) else {
+                return nil
+            }
+            let isFiveHour = (source == .geminiWebFiveHour)
+            guard let window = isFiveHour ? gw.fiveHour : gw.weekly else {
+                return nil
+            }
+            let pacing = window.pacing(now: now)
+            return CompactMenuBarSlotData(
+                kind: .geminiWeb,
+                remainingFraction: window.remainingFraction,
+                displayPercent: window.remainingPercent,
+                paceMarkerFraction: showMenuBarPaceIndicator ? pacing?.expectedRemainingFraction : nil,
+                pacing: pacing,
+                resetShortText: window.ultraCompactCountdown(now: now),
+                accentColor: MenuBarPresentationResolver.geminiWebBlueColor,
+                isIdle: false,
+                windowBadge: isFiveHour ? .fiveHour : .weekly,
+                modelBadge: .geminiWeb
+            )
+
         case .agyActiveFiveHour, .agyActiveWeekly, .agyActiveAuto,
              .geminiFiveHour, .geminiWeekly, .claudeFiveHour, .claudeWeekly:
             let group: AgyQuotaGroup?
@@ -1925,6 +1995,9 @@ public final class AgyStatsViewModel {
             if showMuseTracking {
                 await refreshMuseQuota(forceRefresh: false)
             }
+            if showGeminiWebTracking {
+                await refreshGeminiWebQuota(forceRefresh: false)
+            }
             await checkForUpdates()
         }
     }
@@ -1950,6 +2023,12 @@ public final class AgyStatsViewModel {
                     let shouldPollMuse = self.lastMuseRefreshAt.map { Date().timeIntervalSince($0) >= 300.0 } ?? true
                     if shouldPollMuse {
                         await self.refreshMuseQuota(forceRefresh: false)
+                    }
+                }
+                if let self, self.showGeminiWebTracking {
+                    let shouldPollGeminiWeb = self.lastGeminiWebRefreshAt.map { Date().timeIntervalSince($0) >= 300.0 } ?? true
+                    if shouldPollGeminiWeb {
+                        await self.refreshGeminiWebQuota(forceRefresh: false)
                     }
                 }
                 self?.scheduleAdaptiveQuotaPolling()
@@ -1986,6 +2065,35 @@ public final class AgyStatsViewModel {
             }
             self.museFetchStatus = result.status
             self.isRefreshingMuse = false
+        }
+    }
+
+    public func refreshGeminiWebQuota(forceRefresh: Bool = false) async {
+        let (enabled, manualCookie, alreadyRunning) = await MainActor.run { () -> (Bool, String, Bool) in
+            guard !isRefreshingGeminiWeb else { return (showGeminiWebTracking, geminiWebManualCookieHeader, true) }
+            if showGeminiWebTracking {
+                isRefreshingGeminiWeb = true
+                if geminiWebQuota == nil {
+                    geminiWebFetchStatus = .loading
+                }
+            }
+            return (showGeminiWebTracking, geminiWebManualCookieHeader, false)
+        }
+        guard enabled, !alreadyRunning else { return }
+
+        let result = await GeminiWebQuotaService.fetchUsage(
+            forceRefresh: forceRefresh,
+            manualCookieHeader: manualCookie,
+            userDefaults: userDefaults
+        )
+
+        await MainActor.run {
+            self.lastGeminiWebRefreshAt = Date()
+            if let q = result.quota {
+                self.geminiWebQuota = q
+            }
+            self.geminiWebFetchStatus = result.status
+            self.isRefreshingGeminiWeb = false
         }
     }
     

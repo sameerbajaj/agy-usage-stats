@@ -2862,6 +2862,7 @@ struct agy_usage_statsTests {
 
         let vm = AgyStatsViewModel(userDefaults: isolatedDefaults)
         vm.showMuseTracking = false
+        vm.showGeminiWebTracking = false
         vm.activeConsumerEmail = "ultradevuser@acme.io"
         vm.gcpCreditPool = 12.06
 
@@ -3093,6 +3094,7 @@ struct agy_usage_statsTests {
 
         let vm = AgyStatsViewModel(userDefaults: isolatedDefaults)
         vm.showMuseTracking = false
+        vm.showGeminiWebTracking = false
         vm.activeConsumerEmail = "primary@acme.io"
         var stats = AgyUsageStats.empty
         stats.discoveredConsumerEmails = ["primary@acme.io", "oldaccount@acme.io"]
@@ -3671,6 +3673,167 @@ struct agy_usage_statsTests {
         vm.menuBarLayoutStyle = .barsOnly
         let barsImg = vm.makeMenuBarImage()
         #expect(barsImg.size.width > 18.0 && barsImg.size.width <= 26.0)
+    }
+
+    // MARK: - Gemini Web (gemini.google.com) Usage Tests
+
+    @Test func testGeminiWebTokenExtractionCookieMergeAndBatchExecuteParsing() {
+        // 1. WIZ_global_data token extraction
+        let sampleHtml = #"""
+        <script>window.WIZ_global_data = {"SNlM0e":"AM_xsrf_token_123","cfb2h":"boq_assistant-bard-web-server_20261208.01_p0","FdrFJe":"-1234567890123456789","oPEP7c":"user@gmail.com"};</script>
+        <div>Google AI Ultra</div>
+        """#
+        let tokens = GeminiWebQuotaService.extractPageTokens(from: sampleHtml)
+        #expect(tokens?.snlm0e == "AM_xsrf_token_123")
+        #expect(tokens?.buildLabel == "boq_assistant-bard-web-server_20261208.01_p0")
+        #expect(tokens?.sessionId == "-1234567890123456789")
+        #expect(tokens?.accountEmail == "user@gmail.com")
+        #expect(tokens?.planName == "Gemini Ultra")
+        #expect(GeminiWebQuotaService.extractPageTokens(from: "<html>no tokens</html>") == nil)
+
+        // 2. Manual cookie normalization & multi-domain cookie merging
+        #expect(GeminiWebQuotaService.normalizeManualCookieHeader("  Cookie: SID=abc; __Secure-1PSID=xyz  ") == "SID=abc; __Secure-1PSID=xyz")
+        #expect(GeminiWebQuotaService.normalizeManualCookieHeader("   ") == nil)
+        let merged = GeminiWebQuotaService.mergeCookieHeaders([
+            "SID=root1; __Secure-1PSID=psid1",
+            "SID=override2; NID=nid2"
+        ])
+        #expect(merged == "SID=override2; __Secure-1PSID=psid1; NID=nid2")
+
+        // 3. batchexecute qpEbW response parsing (5h + weekly, fractional vs integer percent, reset-distance cross-check)
+        let now = Date(timeIntervalSince1970: 1_796_000_000)
+        let reset5hSec = Int(now.timeIntervalSince1970 + 3 * 3600 + 1800) // +3h 30m
+        let resetWeeklySec = Int(now.timeIntervalSince1970 + 4 * 86400 + 2 * 3600) // +4d 2h
+
+        // Intentionally swap unit numbers (2 for 5h, 1 for weekly) and include a non-compute row (action == 1)
+        // to verify action==2 filtering and reset-distance classification.
+        let innerJson = "[[[[1,1,0],1,99,[\(reset5hSec),0]],[[1,2,0],2,0.38,[\(reset5hSec),0],62,100],[[1,2,0],1,24,[\(resetWeeklySec),0],76,100]]]"
+        let escapedInner = innerJson.replacingOccurrences(of: "\"", with: "\\\"")
+        let batchBody = ")]}'\n\n123\n[[\"wrb.fr\",\"qpEbW\",\"\(escapedInner)\",null,null,null,\"generic\"]]\n"
+
+        let parsed = GeminiWebQuotaService.parseBatchExecuteResponse(
+            batchBody,
+            accountEmail: "user@gmail.com",
+            planName: "Gemini Ultra",
+            now: now
+        )
+        #expect(parsed != nil)
+        #expect(parsed?.accountEmail == "user@gmail.com")
+        #expect(parsed?.shortPlanBadge == "ULTRA")
+        #expect(abs((parsed?.fiveHour?.percentUsed ?? -1) - 38.0) < 0.001)
+        #expect(abs((parsed?.fiveHour?.remainingFraction ?? -1) - 0.62) < 0.001)
+        #expect(parsed?.fiveHour?.compactCountdown(now: now) == "3h 30m")
+        #expect(parsed?.fiveHour?.ultraCompactCountdown(now: now) == "3h")
+        #expect(abs((parsed?.weekly?.percentUsed ?? -1) - 24.0) < 0.001)
+        #expect(abs((parsed?.weekly?.remainingFraction ?? -1) - 0.76) < 0.001)
+        #expect(parsed?.weekly?.compactCountdown(now: now) == "4d 2h")
+        #expect(parsed?.weekly?.ultraCompactCountdown(now: now) == "4d")
+
+        // 4. Expired 5-hour window automatically normalizes to 0% used / 100% remaining while preserving future weekly
+        let after5h = Date(timeIntervalSince1970: Double(reset5hSec) + 60)
+        let normalized = parsed!.normalizedForCurrentTime(now: after5h)
+        #expect(normalized.fiveHour?.percentUsed == 0.0)
+        #expect(normalized.fiveHour?.remainingFraction == 1.0)
+        #expect(normalized.fiveHour?.resetsAt == nil)
+        #expect(abs((normalized.weekly?.percentUsed ?? -1) - 24.0) < 0.001)
+
+        // 5. Persisted round-trip in isolated UserDefaults
+        let suiteName = "test-gw-persist-\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+        GeminiWebQuotaService.savePersistedQuota(parsed!, userDefaults: isolatedDefaults)
+        let loaded = GeminiWebQuotaService.loadPersistedQuota(userDefaults: isolatedDefaults, now: now)
+        #expect(loaded == parsed)
+    }
+
+    @Test func testGeminiWebTabSlotsSmartGlyphsAndMenuBarRendering() {
+        let suiteName = "test-suite-\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. MenuBarSlotSource includes Gemini Web 5h & Weekly in both Top and Bottom slots
+        #expect(MenuBarSlotSource.topSlotCases.contains(.geminiWebFiveHour))
+        #expect(MenuBarSlotSource.topSlotCases.contains(.geminiWebWeekly))
+        #expect(MenuBarSlotSource.bottomSlotCases.contains(.geminiWebFiveHour))
+        #expect(MenuBarSlotSource.bottomSlotCases.contains(.geminiWebWeekly))
+
+        let vm = AgyStatsViewModel(userDefaults: isolatedDefaults)
+        vm.showMenuBarSpend = false
+        vm.activeConsumerEmail = "primary@acme.io"
+        var stats = AgyUsageStats.empty
+        stats.discoveredConsumerEmails = ["primary@acme.io"]
+        vm.stats = stats
+
+        // 2. Gemini Web tab is enabled by default and hides cleanly when toggled off
+        #expect(vm.primaryAccountTabs.contains(.geminiWeb))
+        vm.showGeminiWebTracking = false
+        #expect(!vm.primaryAccountTabs.contains(.geminiWeb))
+        vm.showGeminiWebTracking = true
+        #expect(vm.primaryAccountTabs.contains(.geminiWeb))
+
+        // 3. Slot resolution and smart glyphs
+        let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        vm.stats.quotaInfo = AgyQuotaInfo(
+            email: "primary@acme.io",
+            plan: "Google AI Pro",
+            groups: [
+                AgyQuotaGroup(displayName: "Gemini Models", buckets: [
+                    AgyQuotaBucket(
+                        bucketId: "gemini-weekly",
+                        displayName: "Weekly Limit Remaining",
+                        remainingFraction: 0.72,
+                        resetDescription: "Resets in 4 days",
+                        disabled: false,
+                        resetTime: iso.string(from: now.addingTimeInterval(4 * 86400)),
+                        isTimerStarted: true
+                    )
+                ])
+            ]
+        )
+        vm.geminiWebQuota = GeminiWebQuotaInfo(
+            accountEmail: "primary@acme.io",
+            planName: "Gemini Pro",
+            fiveHour: GeminiWebWindowQuota(
+                percentUsed: 40.0,
+                resetsAt: now.addingTimeInterval(2 * 3600),
+                windowDuration: 5.0 * 3600.0
+            ),
+            weekly: GeminiWebWindowQuota(
+                percentUsed: 15.0,
+                resetsAt: now.addingTimeInterval(5 * 86400),
+                windowDuration: 7.0 * 86400.0
+            ),
+            lastUpdated: now
+        )
+
+        let gw5h = vm.resolveCompactSlot(.geminiWebFiveHour, now: now)
+        let gwWk = vm.resolveCompactSlot(.geminiWebWeekly, now: now)
+        let agyWk = vm.resolveCompactSlot(.geminiWeekly, now: now)
+
+        #expect(gw5h != nil)
+        #expect(gw5h?.kind == .geminiWeb)
+        #expect(abs((gw5h?.remainingFraction ?? 0) - 0.60) < 0.001)
+        #expect(gw5h?.resetShortText == "2h")
+        #expect(gwWk != nil)
+        #expect(gwWk?.kind == .geminiWeb)
+        #expect(abs((gwWk?.remainingFraction ?? 0) - 0.85) < 0.001)
+        #expect(gwWk?.resetShortText == "5d")
+
+        // Dual Gemini Web -> 5h / 7d labels; AGY + Gemini Web -> AGY chevron + Gemini Web sparkle
+        #expect(AgyMenuBarRenderer.resolveCompactRowGlyphs(for: [gw5h!, gwWk!]) == [.text("5h"), .text("7d")])
+        #expect(AgyMenuBarRenderer.resolveCompactRowGlyphs(for: [agyWk!, gwWk!]) == [.agyChevron, .geminiWebIcon])
+
+        // Render in compact stacked layout
+        vm.compactTopSlot = .geminiWeekly
+        vm.compactBottomSlot = .geminiWebWeekly
+        #expect(vm.usesGeminiWebInCompactBars == true)
+        vm.menuBarLayoutStyle = .compactStacked
+        vm.compactMenuBarDetail = .barPercentAndTime
+        vm.showMenuBarRowIcons = true
+        let img = vm.makeMenuBarImage()
+        #expect(img.size.width > 20.0 && img.size.width <= 94.0)
     }
 }
 

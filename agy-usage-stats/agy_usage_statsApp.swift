@@ -132,6 +132,17 @@ struct MenuBarLabel: View {
                 let pacePart = muse.pacing().map { " · \($0.deltaLabel), \($0.budgetLabel)" } ?? ""
                 lines.append("Muse (\(muse.planName)): \(QuotaPacing.formatSmartPercent(muse.remainingPercent)) left (\(QuotaPacing.formatSmartPercent(muse.percentUsed)) used)\(resetPart)\(pacePart)")
             }
+            if viewModel.showGeminiWebTracking,
+               let gw = viewModel.geminiWebQuota?.normalizedForCurrentTime() {
+                if !slotSources.contains(.geminiWebFiveHour), let fh = gw.fiveHour {
+                    let resetPart = fh.compactCountdown().map { " · resets in \($0)" } ?? ""
+                    lines.append("Gemini Web (5h): \(QuotaPacing.formatSmartPercent(fh.remainingPercent)) left\(resetPart)")
+                }
+                if !slotSources.contains(.geminiWebWeekly), let wk = gw.weekly {
+                    let resetPart = wk.compactCountdown().map { " · resets in \($0)" } ?? ""
+                    lines.append("Gemini Web (Weekly): \(QuotaPacing.formatSmartPercent(wk.remainingPercent)) left\(resetPart)")
+                }
+            }
         } else {
             if let g = viewModel.geminiUsageFraction {
                 let paceSuffix = viewModel.geminiNumberPacing.map { " (\($0.deltaLabel) · \($0.budgetLabel))" } ?? ""
@@ -155,6 +166,16 @@ struct MenuBarLabel: View {
                     lines.append("Muse Additional Tokens: \(topupText)")
                 }
             }
+            if viewModel.showGeminiWebTracking, let gw = viewModel.geminiWebQuota?.normalizedForCurrentTime() {
+                if let fh = gw.fiveHour {
+                    let resetPart = fh.compactCountdown().map { " · resets in \($0)" } ?? ""
+                    lines.append("Gemini Web (5h): \(QuotaPacing.formatSmartPercent(fh.remainingPercent)) left\(resetPart)")
+                }
+                if let wk = gw.weekly {
+                    let resetPart = wk.compactCountdown().map { " · resets in \($0)" } ?? ""
+                    lines.append("Gemini Web (Weekly): \(QuotaPacing.formatSmartPercent(wk.remainingPercent)) left\(resetPart)")
+                }
+            }
         }
         if viewModel.showGcpTab && (viewModel.stats.gcpTodayCost > 0 || viewModel.stats.gcpTotalCost > 0) {
             lines.append(String(format: "GCP Cloud Spend: $%.2f today ($%.2f total)", viewModel.stats.gcpTodayCost, viewModel.stats.gcpTotalCost))
@@ -170,6 +191,7 @@ public struct CompactMenuBarSlotData: Equatable {
     public enum Kind: Equatable {
         case antigravity
         case muse
+        case geminiWeb
     }
 
     public enum WindowBadge: String, Equatable {
@@ -183,6 +205,7 @@ public struct CompactMenuBarSlotData: Equatable {
         case gemini = "G"
         case claude = "C"
         case muse = "M"
+        case geminiWeb = "GW"
     }
 
     public let kind: Kind
@@ -306,6 +329,7 @@ public enum MenuBarPresentationResolver {
     public static let gcpBlueColor = NSColor(red: 0.26, green: 0.52, blue: 0.96, alpha: 1.0)
     public static let apiGreenColor = NSColor(red: 0.15, green: 0.85, blue: 0.55, alpha: 1.0)
     public static let museIndigoColor = NSColor(red: 0.45, green: 0.42, blue: 1.0, alpha: 1.0)
+    public static let geminiWebBlueColor = NSColor(red: 0.26, green: 0.52, blue: 0.96, alpha: 1.0)
 
     public static let healthyGreenColor = NSColor(red: 0.15, green: 0.85, blue: 0.55, alpha: 1.0)
     public static let warningAmberColor = NSColor(red: 1.0, green: 0.60, blue: 0.15, alpha: 1.0)
@@ -713,10 +737,24 @@ public enum AgyMenuBarRenderer {
     public enum CompactRowGlyph: Equatable {
         case agyChevron
         case museIcon
+        case geminiWebIcon
         case text(String)
     }
 
     public static func resolveCompactRowGlyphs(for slots: [CompactMenuBarSlotData]) -> [CompactRowGlyph] {
+        if slots.count == 2 && slots[0].kind == .geminiWeb && slots[1].kind == .geminiWeb {
+            let w0 = slots[0].windowBadge
+            let w1 = slots[1].windowBadge
+            if w0 != w1 {
+                return [
+                    .text(w0?.rawValue ?? "5h"),
+                    .text(w1?.rawValue ?? "7d")
+                ]
+            }
+            return slots.map { slot in
+                slot.windowBadge.map { .text($0.rawValue) } ?? .geminiWebIcon
+            }
+        }
         if slots.count == 2 && slots[0].kind == .antigravity && slots[1].kind == .antigravity {
             let m0 = slots[0].modelBadge
             let m1 = slots[1].modelBadge
@@ -752,7 +790,11 @@ public enum AgyMenuBarRenderer {
             }
         }
         return slots.map { slot in
-            slot.kind == .muse ? .museIcon : .agyChevron
+            switch slot.kind {
+            case .muse: return .museIcon
+            case .geminiWeb: return .geminiWebIcon
+            case .antigravity: return .agyChevron
+            }
         }
     }
 
@@ -815,7 +857,12 @@ public enum AgyMenuBarRenderer {
             let rf = Int((s.remainingFraction * 100.0).rounded())
             let dp = Int((s.displayPercent * 10.0).rounded())
             let pm = s.paceMarkerFraction.map { Int(($0 * 100.0).rounded()) } ?? -1
-            let k = (s.kind == .muse) ? "m" : "a"
+            let k: String
+            switch s.kind {
+            case .muse: k = "m"
+            case .geminiWeb: k = "gw"
+            case .antigravity: k = "a"
+            }
             let wb = s.windowBadge?.rawValue ?? ""
             let mb = s.modelBadge?.rawValue ?? ""
             return "\(k)_\(mb)_\(wb)_\(rf)_\(dp)_\(pm)_\(s.resetShortText ?? "")_\(s.pacing?.status.hashValue ?? 0)"
@@ -938,6 +985,8 @@ public enum AgyMenuBarRenderer {
                         case .letterM:
                             drawMuseMonogram(center: NSPoint(x: iconCenterX, y: cy), color: MenuBarPresentationResolver.museIndigoColor, scale: 1.05)
                         }
+                    case .geminiWebIcon:
+                        drawGeminiSparkle(center: NSPoint(x: iconCenterX, y: cy), color: MenuBarPresentationResolver.geminiWebBlueColor, scale: 1.0)
                     case .text(let badgeText):
                         let badgeAttrs: [NSAttributedString.Key: Any] = [
                             .font: badgeFont,
@@ -1457,6 +1506,22 @@ public enum AgyMenuBarRenderer {
         chevron.lineJoinStyle = .round
         color.setStroke()
         chevron.stroke()
+    }
+
+    /// Crisp 4-point Gemini star sparkle for Gemini Web menu bar rows.
+    private static func drawGeminiSparkle(center: NSPoint, color: NSColor, scale: CGFloat) {
+        let r: CGFloat = 3.2 * scale
+        let cx = center.x
+        let cy = center.y
+        let star = NSBezierPath()
+        star.move(to: NSPoint(x: cx, y: cy + r))
+        star.curve(to: NSPoint(x: cx + r, y: cy), controlPoint1: NSPoint(x: cx, y: cy + r * 0.22), controlPoint2: NSPoint(x: cx + r * 0.22, y: cy))
+        star.curve(to: NSPoint(x: cx, y: cy - r), controlPoint1: NSPoint(x: cx + r * 0.22, y: cy), controlPoint2: NSPoint(x: cx, y: cy - r * 0.22))
+        star.curve(to: NSPoint(x: cx - r, y: cy), controlPoint1: NSPoint(x: cx, y: cy - r * 0.22), controlPoint2: NSPoint(x: cx - r * 0.22, y: cy))
+        star.curve(to: NSPoint(x: cx, y: cy + r), controlPoint1: NSPoint(x: cx - r * 0.22, y: cy), controlPoint2: NSPoint(x: cx, y: cy + r * 0.22))
+        star.close()
+        color.setFill()
+        star.fill()
     }
 
     private static func drawMuseMonogram(center: NSPoint, color: NSColor, scale: CGFloat) {

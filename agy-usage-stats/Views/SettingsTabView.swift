@@ -32,6 +32,8 @@ struct SettingsTabView: View {
     @State private var tempDir = ""
     @State private var isEditingMuseCookie = false
     @State private var draftMuseCookie = ""
+    @State private var isEditingGeminiWebCookie = false
+    @State private var draftGeminiWebCookie = ""
 
     private var theme: ThemeColors { ThemeColors.colors(for: viewModel.selectedTheme, colorScheme: colorScheme) }
 
@@ -414,9 +416,18 @@ struct SettingsTabView: View {
                     .padding(.vertical, 8)
 
                 settingsDivider
+                let topSlotSubtitle: String? = {
+                    if viewModel.compactTopSlot == .museWeekly && viewModel.museQuota == nil {
+                        return "Connect Muse in Accounts tab"
+                    }
+                    if (viewModel.compactTopSlot == .geminiWebFiveHour || viewModel.compactTopSlot == .geminiWebWeekly) && viewModel.geminiWebQuota == nil {
+                        return "Connect Gemini Web in Accounts tab"
+                    }
+                    return nil
+                }()
                 settingsRow(
                     "Top Bar",
-                    subtitle: (viewModel.compactTopSlot == .museWeekly && viewModel.museQuota == nil) ? "Connect Muse in Accounts tab" : nil,
+                    subtitle: topSlotSubtitle,
                     subtitleColor: theme.textTertiary
                 ) {
                     Picker(
@@ -427,6 +438,9 @@ struct SettingsTabView: View {
                                 viewModel.compactTopSlot = newSlot
                                 if newSlot == .museWeekly && !viewModel.showMuseTracking {
                                     viewModel.showMuseTracking = true
+                                }
+                                if (newSlot == .geminiWebFiveHour || newSlot == .geminiWebWeekly) && !viewModel.showGeminiWebTracking {
+                                    viewModel.showGeminiWebTracking = true
                                 }
                             }
                         )
@@ -441,9 +455,18 @@ struct SettingsTabView: View {
                 }
 
                 settingsDivider
+                let bottomSlotSubtitle: String? = {
+                    if viewModel.compactBottomSlot == .museWeekly && viewModel.museQuota == nil {
+                        return "Connect Muse in Accounts tab"
+                    }
+                    if (viewModel.compactBottomSlot == .geminiWebFiveHour || viewModel.compactBottomSlot == .geminiWebWeekly) && viewModel.geminiWebQuota == nil {
+                        return "Connect Gemini Web in Accounts tab"
+                    }
+                    return nil
+                }()
                 settingsRow(
                     "Bottom Bar",
-                    subtitle: (viewModel.compactBottomSlot == .museWeekly && viewModel.museQuota == nil) ? "Connect Muse in Accounts tab" : nil,
+                    subtitle: bottomSlotSubtitle,
                     subtitleColor: theme.textTertiary
                 ) {
                     Picker(
@@ -454,6 +477,9 @@ struct SettingsTabView: View {
                                 viewModel.compactBottomSlot = newSlot
                                 if newSlot == .museWeekly && !viewModel.showMuseTracking {
                                     viewModel.showMuseTracking = true
+                                }
+                                if (newSlot == .geminiWebFiveHour || newSlot == .geminiWebWeekly) && !viewModel.showGeminiWebTracking {
+                                    viewModel.showGeminiWebTracking = true
                                 }
                             }
                         )
@@ -753,6 +779,123 @@ struct SettingsTabView: View {
             }
         }
 
+        let geminiWebAccent = Color(red: 0.26, green: 0.52, blue: 0.96)
+        settingsCard(title: "GEMINI WEB (GEMINI.GOOGLE.COM)") {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text("Track Gemini Web Usage")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(theme.textPrimary.opacity(0.9))
+                        if viewModel.showGeminiWebTracking, let gw = viewModel.geminiWebQuota {
+                            let pillParts: [String] = [
+                                gw.fiveHour.map { "5h \(QuotaPacing.formatSmartPercent($0.remainingPercent))" },
+                                gw.weekly.map { "7d \(QuotaPacing.formatSmartPercent($0.remainingPercent))" }
+                            ].compactMap { $0 }
+                            if !pillParts.isEmpty {
+                                Text(pillParts.joined(separator: " · "))
+                                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(geminiWebAccent)
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(geminiWebAccent.opacity(0.14)))
+                            }
+                        }
+                    }
+                    Text(viewModel.showGeminiWebTracking ? geminiWebStatusCaption : "Separate 5h & weekly web quota")
+                        .font(.system(size: 8.5, weight: .regular))
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 6)
+                Toggle("", isOn: $viewModel.showGeminiWebTracking.animation(.easeInOut(duration: 0.15)))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+
+            if viewModel.showGeminiWebTracking {
+                settingsDivider
+
+                let isManual = !viewModel.geminiWebManualCookieHeader.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                settingsRow(
+                    "Session Sync",
+                    subtitle: isManual ? "Manual Cookie" : "Auto (Brave)"
+                ) {
+                    HStack(spacing: 8) {
+                        Button(isEditingGeminiWebCookie ? "Done" : "Cookie") {
+                            if isEditingGeminiWebCookie {
+                                isEditingGeminiWebCookie = false
+                            } else {
+                                draftGeminiWebCookie = viewModel.geminiWebManualCookieHeader
+                                isEditingGeminiWebCookie = true
+                            }
+                        }
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(theme.textSecondary)
+                        .buttonStyle(.plain)
+
+                        Button {
+                            Task {
+                                await viewModel.refreshGeminiWebQuota(forceRefresh: true)
+                            }
+                        } label: {
+                            if viewModel.isRefreshingGeminiWeb {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Text("Sync")
+                                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                                    .foregroundStyle(geminiWebAccent)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(viewModel.isRefreshingGeminiWeb)
+                    }
+                }
+
+                if isEditingGeminiWebCookie {
+                    settingsDivider
+                    VStack(alignment: .leading, spacing: 6) {
+                        TextField("Optional manual Cookie header (leave empty for Auto)", text: $draftGeminiWebCookie)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .controlSize(.small)
+
+                        HStack(spacing: 8) {
+                            Button("Save & Sync") {
+                                viewModel.geminiWebManualCookieHeader = draftGeminiWebCookie
+                                GeminiWebQuotaService.clearCache(clearCookie: true)
+                                isEditingGeminiWebCookie = false
+                                Task { await viewModel.refreshGeminiWebQuota(forceRefresh: true) }
+                            }
+                            .font(.system(size: 9, weight: .bold))
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+
+                            if !viewModel.geminiWebManualCookieHeader.isEmpty {
+                                Button("Clear (Auto)") {
+                                    draftGeminiWebCookie = ""
+                                    viewModel.geminiWebManualCookieHeader = ""
+                                    GeminiWebQuotaService.clearCache(clearCookie: true)
+                                    isEditingGeminiWebCookie = false
+                                    Task { await viewModel.refreshGeminiWebQuota(forceRefresh: true) }
+                                }
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(theme.textSecondary)
+                                .buttonStyle(.plain)
+                            }
+                            Spacer()
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                }
+            }
+        }
+
         settingsCard(title: "POPOVER TABS") {
             settingsRow("GCP Cloud Billing Tab") {
                 Toggle("", isOn: $viewModel.showGcpTab.animation(.easeInOut(duration: 0.15)))
@@ -799,6 +942,22 @@ struct SettingsTabView: View {
                 return "Connected · resets in \(cd)"
             }
             return "Connected to muse.ai"
+        case .loading:
+            return "Syncing latest usage…"
+        case .idle:
+            return "Ready to sync"
+        case .missingSession(let msg), .sessionExpired(let msg), .error(let msg):
+            return msg
+        }
+    }
+
+    private var geminiWebStatusCaption: String {
+        switch viewModel.geminiWebFetchStatus {
+        case .connected:
+            if let gw = viewModel.geminiWebQuota, let cd = gw.primaryWindow?.compactCountdown() {
+                return "Connected · resets in \(cd)"
+            }
+            return "Connected to gemini.google.com"
         case .loading:
             return "Syncing latest usage…"
         case .idle:

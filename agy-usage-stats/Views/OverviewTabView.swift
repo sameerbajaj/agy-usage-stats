@@ -33,6 +33,7 @@ public struct OverviewTabView: View {
     private enum ResolvedTabSelection {
         case subscription(SubscriptionAccountSummary)
         case muse
+        case geminiWeb
         case gcp(project: String)
         case all
     }
@@ -335,6 +336,9 @@ public struct OverviewTabView: View {
         if activeId == "muse" && viewModel.showMuseTracking {
             selection = .muse
             accountFilter = .all
+        } else if activeId == "gemini-web" && viewModel.showGeminiWebTracking {
+            selection = .geminiWeb
+            accountFilter = .all
         } else if activeId == "gcp" {
             selection = .gcp(project: viewModel.stats.gcpProject ?? "clawdbot-485304")
             accountFilter = .gcp
@@ -401,7 +405,7 @@ public struct OverviewTabView: View {
             tokens = metrics.tokens
             breakdown = metrics.modelBreakdown
 
-        case .muse:
+        case .muse, .geminiWeb:
             cost = 0
             tokens = 0
             queries = 0
@@ -558,6 +562,8 @@ public struct OverviewTabView: View {
                         subscriptionTabBody(summary: summary, snapshot: snapshot)
                     case .muse:
                         museTabBody()
+                    case .geminiWeb:
+                        geminiWebTabBody()
                     case .gcp(let project):
                         gcpTabBody(project: project, snapshot: snapshot)
                     case .all:
@@ -603,6 +609,10 @@ public struct OverviewTabView: View {
                                 Circle()
                                     .fill(Color(red: 0.45, green: 0.42, blue: 1.0))
                                     .frame(width: 5, height: 5)
+                            } else if case .geminiWeb = tab {
+                                Circle()
+                                    .fill(Color(red: 0.26, green: 0.52, blue: 0.96))
+                                    .frame(width: 5, height: 5)
                             }
                             Text(tabLabel(for: tab))
                                 .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium, design: .rounded))
@@ -645,6 +655,17 @@ public struct OverviewTabView: View {
                                 }
                             } label: {
                                 Label("Hide 'Muse' tab", systemImage: "eye.slash")
+                            }
+                        } else if case .geminiWeb = tab {
+                            Button {
+                                withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
+                                    viewModel.showGeminiWebTracking = false
+                                    if selectedAccountTabId == "gemini-web" {
+                                        selectedAccountTabId = "auto"
+                                    }
+                                }
+                            } label: {
+                                Label("Hide 'Gemini' tab", systemImage: "eye.slash")
                             }
                         } else if case .gcp = tab {
                             Button {
@@ -768,6 +789,8 @@ public struct OverviewTabView: View {
             return label
         case .muse:
             return "Muse"
+        case .geminiWeb:
+            return "Gemini"
         case .gcp:
             return "GCP"
         case .all:
@@ -1484,6 +1507,282 @@ public struct OverviewTabView: View {
             }
         }
         .themedCardStyle(theme: theme)
+    }
+
+    // MARK: - Case 1c: Gemini Web (gemini.google.com) Tab View
+
+    @ViewBuilder
+    private func geminiWebTabBody() -> some View {
+        let geminiAccent = Color(red: 0.26, green: 0.52, blue: 0.96)
+        let quota = viewModel.geminiWebQuota?.normalizedForCurrentTime()
+
+        VStack(spacing: 0) {
+            // Identity Header Row
+            HStack(spacing: 6) {
+                Image(systemName: "sparkle")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(geminiAccent)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(quota?.planName ?? "Gemini Web")
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                    if let email = quota?.accountEmail, !email.isEmpty {
+                        Text(email)
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .foregroundStyle(theme.textTertiary)
+                            .lineLimit(1)
+                    }
+                }
+
+                if let quota {
+                    pillBadge(quota.shortPlanBadge, foreground: geminiAccent, background: geminiAccent.opacity(0.14))
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    if let url = URL(string: "https://gemini.google.com/usage") {
+                        openURL(url)
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("gemini.google.com")
+                            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 8, weight: .bold))
+                    }
+                    .foregroundStyle(theme.textSecondary)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2.5)
+                    .background(Capsule().fill(theme.surfaceSecondary))
+                    .overlay(Capsule().stroke(theme.cardStroke, lineWidth: 0.6))
+                }
+                .buttonStyle(.plain)
+                .help("Open Gemini Web usage limits in browser")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+
+            Rectangle().fill(theme.divider).frame(height: 1)
+
+            if let quota, (quota.fiveHour != nil || quota.weekly != nil) {
+                if let fiveHour = quota.fiveHour {
+                    geminiWebWindowSection(
+                        title: "5-Hour Limit",
+                        accent: geminiAccent,
+                        window: fiveHour
+                    )
+                }
+
+                if quota.fiveHour != nil && quota.weekly != nil {
+                    Rectangle().fill(theme.divider).frame(height: 1)
+                }
+
+                if let weekly = quota.weekly {
+                    geminiWebWindowSection(
+                        title: "Weekly Limit",
+                        accent: geminiAccent,
+                        window: weekly
+                    )
+                }
+
+                // Footer: Sync status, warning if stale, Refresh button
+                Rectangle().fill(theme.divider).frame(height: 1)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    if case .sessionExpired(let msg) = viewModel.geminiWebFetchStatus {
+                        HStack(spacing: 5) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(theme.claudeAccent)
+                            Text(msg)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(theme.claudeAccent)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else if case .error(let msg) = viewModel.geminiWebFetchStatus {
+                        HStack(spacing: 5) {
+                            Image(systemName: "exclamationmark.circle")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(theme.textSecondary)
+                            Text(msg)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(theme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        let rel = Self.snapshotRelativeFormatter.localizedString(for: quota.lastUpdated, relativeTo: Date())
+                        Text("Synced \(rel)")
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(theme.textTertiary)
+
+                        Spacer()
+
+                        Button {
+                            Task {
+                                await viewModel.refreshGeminiWebQuota(forceRefresh: true)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if viewModel.isRefreshingGeminiWeb {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 9, weight: .bold))
+                                }
+                                Text("Refresh")
+                                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                            }
+                            .foregroundStyle(geminiAccent)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(viewModel.isRefreshingGeminiWeb)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    switch viewModel.geminiWebFetchStatus {
+                    case .loading, .idle:
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Syncing live usage from gemini.google.com…")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(theme.textSecondary)
+                        }
+                    case .missingSession(let msg), .sessionExpired(let msg), .error(let msg):
+                        Text(msg)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    case .connected:
+                        Text("No Gemini Web usage data yet.")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            Task {
+                                await viewModel.refreshGeminiWebQuota(forceRefresh: true)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 9, weight: .bold))
+                                Text("Retry Sync")
+                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            }
+                            .foregroundStyle(geminiAccent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(geminiAccent.opacity(0.14)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(viewModel.isRefreshingGeminiWeb)
+
+                        Button {
+                            if let url = URL(string: "https://gemini.google.com/usage") {
+                                openURL(url)
+                            }
+                        } label: {
+                            Text("Open gemini.google.com")
+                                .font(.system(size: 10, weight: .medium, design: .rounded))
+                                .foregroundStyle(theme.textSecondary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4.5)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(theme.surfaceSecondary))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+            }
+        }
+        .themedCardStyle(theme: theme)
+    }
+
+    private func geminiWebWindowSection(
+        title: String,
+        accent: Color,
+        window: GeminiWebWindowQuota
+    ) -> some View {
+        let pacing = window.pacing()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 6, height: 6)
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(theme.textPrimary)
+                Spacer()
+                Text("\(QuotaPacing.formatSmartPercent(window.percentUsed)) used")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(theme.textSecondary)
+            }
+
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 8) {
+                    Text("Left")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                        .frame(width: 34, alignment: .leading)
+
+                    PacedQuotaProgressBar(
+                        fraction: window.remainingFraction,
+                        fillColor: healthColor(for: window.remainingFraction),
+                        pacing: pacing,
+                        theme: theme
+                    )
+
+                    Text(QuotaPacing.formatSmartPercent(window.remainingPercent))
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(healthColor(for: window.remainingFraction))
+                        .frame(width: 40, alignment: .trailing)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+
+                    if let countdown = window.compactCountdown() {
+                        Text(countdown)
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(theme.textPrimary)
+                            .frame(width: 66, alignment: .trailing)
+                            .lineLimit(1)
+                    }
+                }
+
+                if let pacing {
+                    pacingCaptionRow(pacing: pacing)
+                        .padding(.leading, 42)
+                }
+            }
+
+            if let resetsAt = window.resetsAt {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary)
+                    Text("Resets \(Self.museResetDateFormatter.string(from: resetsAt))")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(theme.textPrimary.opacity(0.9))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 
     // MARK: - Case 2: GCP Tab View

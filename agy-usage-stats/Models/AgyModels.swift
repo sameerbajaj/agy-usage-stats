@@ -1184,6 +1184,158 @@ nonisolated public struct MuseQuotaInfo: Codable, Equatable, Hashable, Sendable 
     }
 }
 
+// MARK: - Gemini Web (gemini.google.com) Quota Models
+
+nonisolated public enum GeminiWebFetchStatus: Equatable, Sendable {
+    case idle
+    case loading
+    case connected
+    case missingSession(String)
+    case sessionExpired(String)
+    case error(String)
+}
+
+nonisolated public struct GeminiWebWindowQuota: Codable, Equatable, Hashable, Sendable {
+    public let percentUsed: Double
+    public let resetsAt: Date?
+    public let remaining: Double?
+    public let limit: Double?
+    public let windowDuration: TimeInterval
+
+    public init(
+        percentUsed: Double,
+        resetsAt: Date? = nil,
+        remaining: Double? = nil,
+        limit: Double? = nil,
+        windowDuration: TimeInterval
+    ) {
+        self.percentUsed = min(100.0, max(0.0, percentUsed))
+        self.resetsAt = resetsAt
+        self.remaining = remaining
+        self.limit = limit
+        self.windowDuration = windowDuration
+    }
+
+    public var remainingFraction: Double {
+        max(0.0, min(1.0, (100.0 - percentUsed) / 100.0))
+    }
+
+    public var remainingPercent: Double {
+        remainingFraction * 100.0
+    }
+
+    public func compactCountdown(now: Date = Date()) -> String? {
+        guard let resetsAt else { return nil }
+        let diff = resetsAt.timeIntervalSince(now)
+        guard diff > 0 else { return "Resetting…" }
+        let totalMinutes = Int(diff) / 60
+        let days = totalMinutes / (24 * 60)
+        let hours = (totalMinutes % (24 * 60)) / 60
+        let minutes = totalMinutes % 60
+        if days > 0 {
+            return "\(days)d \(hours)h"
+        } else if hours > 0 {
+            return "\(hours)h \(minutes)m"
+        } else {
+            return "\(max(1, minutes))m"
+        }
+    }
+
+    public func ultraCompactCountdown(now: Date = Date()) -> String? {
+        guard let resetsAt else { return nil }
+        let diff = resetsAt.timeIntervalSince(now)
+        guard diff > 0 else { return "now" }
+        let totalMinutes = Int(diff) / 60
+        let days = totalMinutes / (24 * 60)
+        let hours = (totalMinutes % (24 * 60)) / 60
+        if days > 0 {
+            return "\(days)d"
+        } else if hours > 0 {
+            return "\(hours)h"
+        } else {
+            return "\(max(1, totalMinutes))m"
+        }
+    }
+
+    public func pacing(now: Date = Date()) -> QuotaPacing? {
+        guard let resetsAt else { return nil }
+        return QuotaPacing.compute(
+            remainingFraction: remainingFraction,
+            resetsAt: resetsAt,
+            windowDuration: windowDuration,
+            now: now
+        )
+    }
+
+    public func normalizedForCurrentTime(now: Date = Date()) -> GeminiWebWindowQuota {
+        guard let resetsAt, resetsAt <= now, percentUsed > 0 else {
+            return self
+        }
+        return GeminiWebWindowQuota(
+            percentUsed: 0.0,
+            resetsAt: nil,
+            remaining: limit,
+            limit: limit,
+            windowDuration: windowDuration
+        )
+    }
+}
+
+nonisolated public struct GeminiWebQuotaInfo: Codable, Equatable, Hashable, Sendable {
+    public let accountEmail: String?
+    public let planName: String
+    public let fiveHour: GeminiWebWindowQuota?
+    public let weekly: GeminiWebWindowQuota?
+    public let lastUpdated: Date
+
+    public init(
+        accountEmail: String? = nil,
+        planName: String = "Gemini Web",
+        fiveHour: GeminiWebWindowQuota? = nil,
+        weekly: GeminiWebWindowQuota? = nil,
+        lastUpdated: Date = Date()
+    ) {
+        self.accountEmail = accountEmail
+        self.planName = planName
+        self.fiveHour = fiveHour
+        self.weekly = weekly
+        self.lastUpdated = lastUpdated
+    }
+
+    /// Returns the tighter (higher percentUsed) of the 5-hour and weekly windows, matching Gemini's own badge.
+    public var primaryWindow: GeminiWebWindowQuota? {
+        switch (fiveHour, weekly) {
+        case (let f?, let w?):
+            return f.percentUsed >= w.percentUsed ? f : w
+        case (let f?, nil):
+            return f
+        case (nil, let w?):
+            return w
+        case (nil, nil):
+            return nil
+        }
+    }
+
+    public var shortPlanBadge: String {
+        let lower = planName.lowercased()
+        if lower.contains("ultra") { return "ULTRA" }
+        if lower.contains("pro") || lower.contains("advanced") { return "PRO" }
+        if lower.contains("plus") { return "PLUS" }
+        if lower.contains("free") { return "FREE" }
+        return "WEB"
+    }
+
+    public func normalizedForCurrentTime(now: Date = Date()) -> GeminiWebQuotaInfo {
+        GeminiWebQuotaInfo(
+            accountEmail: accountEmail,
+            planName: planName,
+            fiveHour: fiveHour?.normalizedForCurrentTime(now: now),
+            weekly: weekly?.normalizedForCurrentTime(now: now),
+            lastUpdated: lastUpdated
+        )
+    }
+}
+
 // MARK: - Quota Allowance Pacing Engine
 
 nonisolated public struct QuotaPacing: Equatable, Sendable {

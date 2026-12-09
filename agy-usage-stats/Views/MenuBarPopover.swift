@@ -81,6 +81,9 @@ public struct MenuBarPopover: View {
                 if viewModel.showMuseTracking {
                     await viewModel.refreshMuseQuota(forceRefresh: false)
                 }
+                if viewModel.showGeminiWebTracking {
+                    await viewModel.refreshGeminiWebQuota(forceRefresh: false)
+                }
             }
         }
     }
@@ -113,7 +116,7 @@ public struct MenuBarPopover: View {
                 
                 // Refresh & Settings Gear controls
                 HStack(spacing: 4) {
-                    if viewModel.isRefreshing || viewModel.isRefreshingMuse {
+                    if viewModel.isRefreshing || viewModel.isRefreshingMuse || viewModel.isRefreshingGeminiWeb {
                         ProgressView()
                             .controlSize(.mini)
                             .frame(width: 24, height: 24)
@@ -123,6 +126,9 @@ public struct MenuBarPopover: View {
                                 await viewModel.refresh()
                                 if viewModel.showMuseTracking {
                                     await viewModel.refreshMuseQuota(forceRefresh: true)
+                                }
+                                if viewModel.showGeminiWebTracking {
+                                    await viewModel.refreshGeminiWebQuota(forceRefresh: true)
                                 }
                             }
                         } label: {
