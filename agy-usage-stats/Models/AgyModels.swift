@@ -1245,6 +1245,13 @@ nonisolated public struct GeminiWebWindowQuota: Codable, Equatable, Hashable, Se
         return max(0.0, total - remaining)
     }
 
+    /// Returns true if this window's start time (`resetsAt - windowDuration`) falls on the same calendar day as `now`.
+    public func startedToday(now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        guard let resetsAt, windowDuration > 0 else { return false }
+        let startedAt = resetsAt.addingTimeInterval(-windowDuration)
+        return calendar.isDate(startedAt, inSameDayAs: now)
+    }
+
     public func compactCountdown(now: Date = Date()) -> String? {
         guard let resetsAt else { return nil }
         let diff = resetsAt.timeIntervalSince(now)
@@ -1361,8 +1368,8 @@ nonisolated public struct GeminiWebQuotaInfo: Codable, Equatable, Hashable, Send
 // MARK: - Gemini Web Neon GXU-Delta Cost Estimator
 
 nonisolated public enum GeminiWebCostProfile: String, Codable, CaseIterable, Identifiable, Sendable {
-    case neonLow = "Gemini Web Neon (Low)"
     case neonTask = "Gemini Web Neon (Task)"
+    case neonLow = "Gemini Web Neon (Low)"
     case custom = "Custom"
 
     public var id: String { rawValue }
@@ -1373,8 +1380,8 @@ nonisolated public enum GeminiWebCostProfile: String, Codable, CaseIterable, Ide
 
     public var shortLabel: String {
         switch self {
-        case .neonLow: return "Low"
         case .neonTask: return "Task"
+        case .neonLow: return "Low"
         case .custom: return "Custom"
         }
     }
@@ -1383,16 +1390,16 @@ nonisolated public enum GeminiWebCostProfile: String, Codable, CaseIterable, Ide
     /// and observed Gemini Web GXU pool capacities (~2,400 GXU / 5h, ~48,384 GXU / 7d on Pro).
     public var defaultDollarsPer1000Gxu: Double {
         switch self {
-        case .neonLow: return 1.50
         case .neonTask: return 2.50
-        case .custom: return 1.50
+        case .neonLow: return 1.50
+        case .custom: return 2.50
         }
     }
 
     public var caption: String {
         switch self {
-        case .neonLow: return "Chat default · $1.50 / 1k GXU"
-        case .neonTask: return "Elevated thinking · $2.50 / 1k GXU"
+        case .neonTask: return "Default · $2.50 / 1k GXU"
+        case .neonLow: return "Light chat · $1.50 / 1k GXU"
         case .custom: return "Custom $/1k GXU calibration"
         }
     }

@@ -1729,146 +1729,103 @@ public struct OverviewTabView: View {
         accent: Color
     ) -> some View {
         let rate = viewModel.geminiWebEffectiveDollarsPer1000Gxu
-        let todayCredits = viewModel.geminiWebTodayCredits
         let todayCost = viewModel.geminiWebTodayEstimatedCost
-        let fiveHourCredits = quota.fiveHour?.usedCredits
-        let fiveHourCost = fiveHourCredits.map { GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: rate) }
-        let weeklyCredits = quota.weekly?.usedCredits
-        let weeklyCost = weeklyCredits.map { GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: rate) }
-        let sevenDayCredits = viewModel.geminiWebLast7DaysCredits
-        let sevenDayCost = viewModel.geminiWebLast7DaysEstimatedCost
+        let fiveHourUsedCost = quota.fiveHour?.usedCredits.map {
+            GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: rate)
+        }
+        let fiveHourTotalValue = quota.fiveHour?.effectiveLimit.map {
+            GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: rate)
+        }
+        let weeklyUsedCost = quota.weekly?.usedCredits.map {
+            GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: rate)
+        }
+        let weeklyTotalValue = quota.weekly?.effectiveLimit.map {
+            GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: rate)
+        }
 
         return VStack(spacing: 0) {
-            // Header: Model Identity + Profile Switcher
+            // Header: Clean model identity + single badge (no cramped switcher)
             HStack(spacing: 6) {
                 Circle()
                     .fill(accent)
                     .frame(width: 6, height: 6)
 
-                Text("GEMINI WEB NEON")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                Text("Gemini Web Neon")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
 
-                pillBadge("EST. API VALUE", foreground: theme.costGreen, background: theme.costGreen.opacity(0.14))
-
                 Spacer(minLength: 4)
 
-                HStack(spacing: 1.5) {
-                    ForEach(GeminiWebCostProfile.allCases) { profile in
-                        let isSelected = (viewModel.geminiWebCostProfile == profile)
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.15)) {
-                                viewModel.geminiWebCostProfile = profile
-                            }
-                        } label: {
-                            Text(profile.shortLabel)
-                                .font(.system(size: 8.5, weight: isSelected ? .bold : .medium, design: .rounded))
-                                .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2.5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 4.5)
-                                        .fill(isSelected ? theme.cardFillHovered : Color.clear)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 4.5)
-                                        .stroke(isSelected ? theme.cardStroke : Color.clear, lineWidth: 0.5)
-                                )
-                                .contentShape(RoundedRectangle(cornerRadius: 4.5))
-                        }
-                        .buttonStyle(.plain)
-                        .help(profile.caption)
-                    }
-                }
-                .padding(2)
-                .background(RoundedRectangle(cornerRadius: 6).fill(theme.surfaceSecondary))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(theme.cardStroke.opacity(0.55), lineWidth: 0.5))
+                pillBadge("EST. API VALUE", foreground: theme.costGreen, background: theme.costGreen.opacity(0.14))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
 
             Rectangle().fill(theme.divider).frame(height: 1)
 
-            // 3-Column Metrics Grid: Today (Delta), 5h Pool, Weekly Pool
-            HStack(spacing: 0) {
-                geminiWebMetricColumn(
-                    label: "TODAY (Δ)",
-                    cost: todayCost,
-                    credits: todayCredits,
-                    valueColor: todayCost > 0.005 ? theme.costGreen : theme.textPrimary,
-                    placeholderWhenZero: viewModel.geminiWebCostLedger.sampleCount <= 1 ? "Tracking Δ…" : nil
-                )
+            // Hero Row: Today vs. This Week (matches Pro / GCP spend card style)
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(String(format: "$%.2f", todayCost))
+                        .font(.system(size: 20, weight: .bold, design: .monospaced))
+                        .foregroundStyle(todayCost > 0.005 ? theme.costGreen : theme.textPrimary)
 
-                Rectangle()
-                    .fill(theme.divider)
-                    .frame(width: 1)
-                    .padding(.vertical, 6)
+                    Text("Spent today")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                }
 
-                geminiWebMetricColumn(
-                    label: "5H POOL",
-                    cost: fiveHourCost,
-                    credits: fiveHourCredits,
-                    valueColor: accent
-                )
+                Spacer(minLength: 8)
 
-                Rectangle()
-                    .fill(theme.divider)
-                    .frame(width: 1)
-                    .padding(.vertical, 6)
+                if let weeklyUsedCost {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(String(format: "$%.2f", weeklyUsedCost))
+                            .font(.system(size: 14, weight: .bold, design: .monospaced))
+                            .foregroundStyle(theme.textPrimary)
 
-                geminiWebMetricColumn(
-                    label: "WEEKLY POOL",
-                    cost: weeklyCost,
-                    credits: weeklyCredits,
-                    valueColor: theme.textPrimary
+                        Text("Spent this week")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
+            // Window Breakdown: Spent of Total Limit (directly tied to the % bars above)
+            if let fiveHour = quota.fiveHour, let used = fiveHourUsedCost, let total = fiveHourTotalValue {
+                Rectangle().fill(theme.divider).frame(height: 1)
+                geminiWebWindowCostRow(
+                    title: "5-Hour Window",
+                    usedCost: used,
+                    totalValue: total,
+                    percentUsed: fiveHour.percentUsed,
+                    accent: accent
                 )
             }
-            .padding(.vertical, 9)
 
-            // Optional inline Custom $/1k GXU calibration row
-            if viewModel.geminiWebCostProfile == .custom {
+            if let weekly = quota.weekly, let used = weeklyUsedCost, let total = weeklyTotalValue {
                 Rectangle().fill(theme.divider).frame(height: 1)
-
-                HStack(spacing: 8) {
-                    Text("Rate ($ / 1k GXU)")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(theme.textSecondary)
-                    Spacer()
-                    TextField(
-                        "1.50",
-                        value: Binding(
-                            get: { viewModel.geminiWebCustomDollarsPer1000Gxu },
-                            set: { viewModel.geminiWebCustomDollarsPer1000Gxu = $0 }
-                        ),
-                        format: .number.precision(.fractionLength(0...2))
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 10, design: .monospaced))
-                    .frame(width: 64)
-                    .multilineTextAlignment(.trailing)
-                    .controlSize(.mini)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+                geminiWebWindowCostRow(
+                    title: "Weekly Window",
+                    usedCost: used,
+                    totalValue: total,
+                    percentUsed: weekly.percentUsed,
+                    accent: theme.textPrimary
+                )
             }
 
             Rectangle().fill(theme.divider).frame(height: 1)
 
-            // Footer: Active calibration rate, 7d delta, and Reset button
+            // Subtle single-line calibration footer
             HStack(spacing: 6) {
-                Text(String(format: "$%.2f/1k GXU · Neon $3/$15", rate))
+                Text(String(format: "Calibrated at $%.2f / 1k GXU · Neon $3/$15", rate))
                     .font(.system(size: 9, weight: .medium, design: .monospaced))
                     .foregroundStyle(theme.textTertiary)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
-
-                if sevenDayCredits > 0 {
-                    Text(String(format: "7d Δ: $%.2f", sevenDayCost))
-                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(theme.costGreen)
-                }
 
                 if viewModel.geminiWebCostLedger.totalTrackedCredits > 0 {
                     Button {
@@ -1876,16 +1833,16 @@ public struct OverviewTabView: View {
                             viewModel.resetGeminiWebCostLedger()
                         }
                     } label: {
-                        Text("Reset Δ")
+                        Text("Reset")
                             .font(.system(size: 8.5, weight: .semibold, design: .rounded))
                             .foregroundStyle(theme.textSecondary)
-                            .padding(.horizontal, 5.5)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Capsule().fill(theme.surfaceSecondary))
                             .overlay(Capsule().stroke(theme.cardStroke, lineWidth: 0.5))
                     }
                     .buttonStyle(.plain)
-                    .help("Clear tracked daily/7-day GXU delta history and re-anchor to the current snapshot")
+                    .help("Reset tracked daily spend baseline to the current snapshot")
                 }
             }
             .padding(.horizontal, 12)
@@ -1894,50 +1851,38 @@ public struct OverviewTabView: View {
         .themedCardStyle(theme: theme)
     }
 
-    private func geminiWebMetricColumn(
-        label: String,
-        cost: Double?,
-        credits: Double?,
-        valueColor: Color,
-        placeholderWhenZero: String? = nil
+    private func geminiWebWindowCostRow(
+        title: String,
+        usedCost: Double,
+        totalValue: Double,
+        percentUsed: Double,
+        accent: Color
     ) -> some View {
-        VStack(spacing: 2.5) {
-            Text(label)
-                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                .foregroundStyle(theme.textTertiary)
-                .lineLimit(1)
+        let remainingValue = max(0.0, totalValue - usedCost)
+        return HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(theme.textPrimary)
 
-            if let cost {
-                Text(String(format: "$%.2f", cost))
-                    .font(.system(size: 13.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(valueColor)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            } else {
-                Text("—")
-                    .font(.system(size: 13.5, weight: .bold, design: .monospaced))
+                Text(String(format: "%@ used · $%.2f left", QuotaPacing.formatSmartPercent(percentUsed), remainingValue))
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
                     .foregroundStyle(theme.textTertiary)
             }
 
-            if let credits, credits > 0.4 {
-                Text(GeminiWebCostLedger.formatGxu(credits))
-                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+            Spacer(minLength: 6)
+
+            HStack(spacing: 3) {
+                Text(String(format: "$%.2f", usedCost))
+                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(accent)
+                Text(String(format: "of $%.2f", totalValue))
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundStyle(theme.textSecondary)
-                    .lineLimit(1)
-            } else if let placeholder = placeholderWhenZero {
-                Text(placeholder)
-                    .font(.system(size: 8.5, weight: .medium, design: .rounded))
-                    .foregroundStyle(theme.textTertiary)
-                    .lineLimit(1)
-            } else {
-                Text(credits != nil ? "0 GXU" : "—")
-                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(theme.textTertiary)
-                    .lineLimit(1)
             }
         }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 
     private func geminiWebWindowSection(

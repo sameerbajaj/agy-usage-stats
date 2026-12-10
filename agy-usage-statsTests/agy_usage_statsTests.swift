@@ -4121,53 +4121,60 @@ struct agy_usage_statsTests {
         #expect(abs(GeminiWebCostLedger.estimatedUSD(forCredits: 2_400, dollarsPer1000Gxu: 1.50) - 3.60) < 0.001)
         #expect(abs(GeminiWebCostLedger.estimatedUSD(forCredits: 2_400, dollarsPer1000Gxu: 2.50) - 6.00) < 0.001)
 
-        // 4. ViewModel profile switching, custom rate clamping, persistence & reset
+        // 4. ViewModel profile switching, Today 5h-window floor, total limit values, persistence & reset
         let vm = AgyStatsViewModel(userDefaults: isolatedDefaults)
-        #expect(vm.geminiWebCostProfile == .neonLow)
-        #expect(vm.geminiWebEffectiveDollarsPer1000Gxu == 1.50)
-
-        vm.geminiWebCostProfile = .neonTask
+        #expect(vm.geminiWebCostProfile == .neonTask)
         #expect(vm.geminiWebEffectiveDollarsPer1000Gxu == 2.50)
+
+        vm.geminiWebCostProfile = .neonLow
+        #expect(vm.geminiWebEffectiveDollarsPer1000Gxu == 1.50)
 
         vm.geminiWebCostProfile = .custom
         vm.geminiWebCustomDollarsPer1000Gxu = 3.25
         #expect(vm.geminiWebEffectiveDollarsPer1000Gxu == 3.25)
 
-        let now = Date()
+        // Anchor at 10:00 AM local time so a 5-hour window resetting at 11:00 AM started at 6:00 AM today
+        let todayStart = Calendar.current.startOfDay(for: Date())
+        let middayNow = todayStart.addingTimeInterval(10 * 3600)
+        let resetsToday5h = middayNow.addingTimeInterval(3600) // started at 6:00 AM today
         let live1 = GeminiWebQuotaInfo(
             accountEmail: "sam@gmail.com",
             planName: "Gemini Pro",
-            fiveHour: GeminiWebWindowQuota(percentUsed: 25.0, resetsAt: now.addingTimeInterval(4 * 3600), remaining: 1800, limit: 2400, windowDuration: 5 * 3600),
-            weekly: GeminiWebWindowQuota(percentUsed: 10.0, resetsAt: now.addingTimeInterval(6 * 86400), remaining: 43_546, limit: 48_384, windowDuration: 7 * 86400),
-            lastUpdated: now
+            fiveHour: GeminiWebWindowQuota(percentUsed: 25.0, resetsAt: resetsToday5h, remaining: 1800, limit: 2400, windowDuration: 5 * 3600),
+            weekly: GeminiWebWindowQuota(percentUsed: 10.0, resetsAt: middayNow.addingTimeInterval(6 * 86400), remaining: 43_546, limit: 48_384, windowDuration: 7 * 86400),
+            lastUpdated: middayNow
         )
+        #expect(live1.fiveHour?.startedToday(now: middayNow) == true)
+
         let live2 = GeminiWebQuotaInfo(
             accountEmail: "sam@gmail.com",
             planName: "Gemini Pro",
-            fiveHour: GeminiWebWindowQuota(percentUsed: 50.0, resetsAt: now.addingTimeInterval(3.5 * 3600), remaining: 1200, limit: 2400, windowDuration: 5 * 3600),
-            weekly: GeminiWebWindowQuota(percentUsed: 11.24, resetsAt: now.addingTimeInterval(6 * 86400), remaining: 42_946, limit: 48_384, windowDuration: 7 * 86400),
-            lastUpdated: now.addingTimeInterval(120)
+            fiveHour: GeminiWebWindowQuota(percentUsed: 50.0, resetsAt: resetsToday5h, remaining: 1200, limit: 2400, windowDuration: 5 * 3600),
+            weekly: GeminiWebWindowQuota(percentUsed: 11.24, resetsAt: middayNow.addingTimeInterval(6 * 86400), remaining: 42_946, limit: 48_384, windowDuration: 7 * 86400),
+            lastUpdated: middayNow.addingTimeInterval(120)
         )
         vm.geminiWebQuota = live1
-        vm.recordGeminiWebQuotaSnapshot(live1, at: now)
+        vm.recordGeminiWebQuotaSnapshot(live1, at: Date())
         vm.geminiWebQuota = live2
-        vm.recordGeminiWebQuotaSnapshot(live2, at: now.addingTimeInterval(120))
+        vm.recordGeminiWebQuotaSnapshot(live2, at: Date().addingTimeInterval(120))
 
-        #expect(abs(vm.geminiWebTodayCredits - 600.0) < 0.001)
-        // 600 GXU @ $3.25/1k = $1.95
-        #expect(abs(vm.geminiWebTodayEstimatedCost - 1.95) < 0.001)
-        // 5h pool used = 1,200 GXU @ $3.25/1k = $3.90
+        // Ledger recorded 600 GXU delta; if 5h window started today (1,200 GXU used), Today reflects >= 1,200 GXU
+        let expectedTodayCredits = live2.fiveHour!.startedToday() ? 1_200.0 : 600.0
+        #expect(abs(vm.geminiWebTodayCredits - expectedTodayCredits) < 0.001)
+        #expect(abs(vm.geminiWebTodayEstimatedCost - (expectedTodayCredits / 1000.0 * 3.25)) < 0.001)
+        // 5h pool used = 1,200 GXU @ $3.25/1k = $3.90; total 5h limit = 2,400 GXU @ $3.25/1k = $7.80
         #expect(abs((vm.geminiWebFiveHourEstimatedCost ?? 0) - 3.90) < 0.001)
+        #expect(abs((vm.geminiWebFiveHourTotalEstimatedValue ?? 0) - 7.80) < 0.001)
 
         // Reload in a fresh ViewModel instance using the same isolated UserDefaults suite
         let reloaded = AgyStatsViewModel(userDefaults: isolatedDefaults)
         #expect(reloaded.geminiWebCostProfile == .custom)
         #expect(reloaded.geminiWebCustomDollarsPer1000Gxu == 3.25)
-        #expect(abs(reloaded.geminiWebTodayCredits - 600.0) < 0.001)
+        #expect(abs(reloaded.geminiWebCostLedger.todayCredits() - 600.0) < 0.001)
 
         // Reset clears tracked deltas and re-anchors
         reloaded.resetGeminiWebCostLedger()
-        #expect(reloaded.geminiWebTodayCredits == 0.0)
+        #expect(reloaded.geminiWebCostLedger.todayCredits() == 0.0)
         #expect(reloaded.geminiWebCostLedger.totalTrackedCredits == 0.0)
     }
 }

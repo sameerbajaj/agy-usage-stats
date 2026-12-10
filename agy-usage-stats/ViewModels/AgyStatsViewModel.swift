@@ -484,7 +484,13 @@ public final class AgyStatsViewModel {
     }
 
     public var geminiWebTodayCredits: Double {
-        geminiWebCostLedger.todayCredits()
+        let tracked = geminiWebCostLedger.todayCredits()
+        if let fiveHour = geminiWebQuota?.normalizedForCurrentTime().fiveHour,
+           fiveHour.startedToday(),
+           let fiveHourUsed = fiveHour.usedCredits {
+            return max(tracked, fiveHourUsed)
+        }
+        return tracked
     }
 
     public var geminiWebTodayEstimatedCost: Double {
@@ -509,12 +515,24 @@ public final class AgyStatsViewModel {
         }
     }
 
+    public var geminiWebFiveHourTotalEstimatedValue: Double? {
+        geminiWebQuota?.normalizedForCurrentTime().fiveHour?.effectiveLimit.map {
+            GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: geminiWebEffectiveDollarsPer1000Gxu)
+        }
+    }
+
     public var geminiWebWeeklyUsedCredits: Double? {
         geminiWebQuota?.normalizedForCurrentTime().weekly?.usedCredits
     }
 
     public var geminiWebWeeklyEstimatedCost: Double? {
         geminiWebWeeklyUsedCredits.map {
+            GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: geminiWebEffectiveDollarsPer1000Gxu)
+        }
+    }
+
+    public var geminiWebWeeklyTotalEstimatedValue: Double? {
+        geminiWebQuota?.normalizedForCurrentTime().weekly?.effectiveLimit.map {
             GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: geminiWebEffectiveDollarsPer1000Gxu)
         }
     }
@@ -1201,14 +1219,14 @@ public final class AgyStatsViewModel {
            let parsedProfile = GeminiWebCostProfile(rawValue: savedProfile) {
             self.geminiWebCostProfile = parsedProfile
         } else {
-            self.geminiWebCostProfile = .neonLow
+            self.geminiWebCostProfile = .neonTask
         }
 
         if let rawCustomRate = userDefaults.object(forKey: "agy_geminiWebCustomDollarsPer1000Gxu") as? NSNumber,
            rawCustomRate.doubleValue > 0 {
             self.geminiWebCustomDollarsPer1000Gxu = max(0.01, (rawCustomRate.doubleValue * 100.0).rounded() / 100.0)
         } else {
-            self.geminiWebCustomDollarsPer1000Gxu = GeminiWebCostProfile.neonLow.defaultDollarsPer1000Gxu
+            self.geminiWebCustomDollarsPer1000Gxu = GeminiWebCostProfile.neonTask.defaultDollarsPer1000Gxu
         }
 
         self.geminiWebCostLedger = GeminiWebQuotaService.loadCostLedger(userDefaults: userDefaults)
