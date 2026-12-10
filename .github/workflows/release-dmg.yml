@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-dmg-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-dmg:
     runs-on: macos-latest
@@ -117,8 +121,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete latest --cleanup-tag --yes 2>/dev/null || true
-          sleep 2
+          gh release delete latest --cleanup-tag --yes || true
+          gh api -X DELETE "repos/${{ github.repository }}/git/refs/tags/latest" 2>/dev/null || true
+
+          # Wait for GitHub API eventual consistency after deleting the rolling release & tag
+          for i in {1..10}; do
+            if ! gh release view latest >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
 
           CHANGELOG=$(git log --pretty=format:"- %s (%h)" -10)
 
@@ -131,10 +143,18 @@ jobs:
           EOF
           )
 
-          gh release create latest \
+          if ! gh release create latest \
+            --target "$GITHUB_SHA" \
             --title "$APP_NAME ${{ steps.vars.outputs.marketing_version }}" \
             --latest \
-            --notes "$NOTES"
+            --notes "$NOTES"; then
+            echo "⚠️ Rolling 'latest' release still existed; updating in place..."
+            gh release edit latest \
+              --target "$GITHUB_SHA" \
+              --title "$APP_NAME ${{ steps.vars.outputs.marketing_version }}" \
+              --latest \
+              --notes "$NOTES"
+          fi
 
       - name: Upload DMG to release
         env:
