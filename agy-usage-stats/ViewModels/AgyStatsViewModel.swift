@@ -458,6 +458,89 @@ public final class AgyStatsViewModel {
         }
     }
 
+    public var geminiWebCostProfile: GeminiWebCostProfile {
+        didSet {
+            userDefaults.set(geminiWebCostProfile.rawValue, forKey: "agy_geminiWebCostProfile")
+        }
+    }
+
+    public var geminiWebCustomDollarsPer1000Gxu: Double {
+        didSet {
+            let clamped = max(0.01, (geminiWebCustomDollarsPer1000Gxu * 100.0).rounded() / 100.0)
+            if abs(clamped - geminiWebCustomDollarsPer1000Gxu) > 0.0001 {
+                geminiWebCustomDollarsPer1000Gxu = clamped
+                return
+            }
+            userDefaults.set(clamped, forKey: "agy_geminiWebCustomDollarsPer1000Gxu")
+        }
+    }
+
+    public var geminiWebCostLedger: GeminiWebCostLedger = .empty
+
+    public var geminiWebEffectiveDollarsPer1000Gxu: Double {
+        geminiWebCostProfile == .custom
+            ? geminiWebCustomDollarsPer1000Gxu
+            : geminiWebCostProfile.defaultDollarsPer1000Gxu
+    }
+
+    public var geminiWebTodayCredits: Double {
+        geminiWebCostLedger.todayCredits()
+    }
+
+    public var geminiWebTodayEstimatedCost: Double {
+        GeminiWebCostLedger.estimatedUSD(forCredits: geminiWebTodayCredits, dollarsPer1000Gxu: geminiWebEffectiveDollarsPer1000Gxu)
+    }
+
+    public var geminiWebLast7DaysCredits: Double {
+        geminiWebCostLedger.last7DaysCredits()
+    }
+
+    public var geminiWebLast7DaysEstimatedCost: Double {
+        GeminiWebCostLedger.estimatedUSD(forCredits: geminiWebLast7DaysCredits, dollarsPer1000Gxu: geminiWebEffectiveDollarsPer1000Gxu)
+    }
+
+    public var geminiWebFiveHourUsedCredits: Double? {
+        geminiWebQuota?.normalizedForCurrentTime().fiveHour?.usedCredits
+    }
+
+    public var geminiWebFiveHourEstimatedCost: Double? {
+        geminiWebFiveHourUsedCredits.map {
+            GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: geminiWebEffectiveDollarsPer1000Gxu)
+        }
+    }
+
+    public var geminiWebWeeklyUsedCredits: Double? {
+        geminiWebQuota?.normalizedForCurrentTime().weekly?.usedCredits
+    }
+
+    public var geminiWebWeeklyEstimatedCost: Double? {
+        geminiWebWeeklyUsedCredits.map {
+            GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: geminiWebEffectiveDollarsPer1000Gxu)
+        }
+    }
+
+    @discardableResult
+    public func recordGeminiWebQuotaSnapshot(
+        _ quota: GeminiWebQuotaInfo,
+        at now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> Double {
+        var updated = geminiWebCostLedger
+        let delta = updated.recordSnapshot(quota, at: now, calendar: calendar)
+        geminiWebCostLedger = updated
+        GeminiWebQuotaService.saveCostLedger(updated, userDefaults: userDefaults)
+        return delta
+    }
+
+    public func resetGeminiWebCostLedger() {
+        var fresh = GeminiWebCostLedger.empty
+        if let current = geminiWebQuota {
+            _ = fresh.recordSnapshot(current, at: current.lastUpdated)
+        }
+        geminiWebCostLedger = fresh
+        GeminiWebQuotaService.saveCostLedger(fresh, userDefaults: userDefaults)
+    }
+
     public var geminiWebQuota: GeminiWebQuotaInfo? = nil
     public var geminiWebFetchStatus: GeminiWebFetchStatus = .idle
     public var isRefreshingGeminiWeb: Bool = false
@@ -1113,6 +1196,22 @@ public final class AgyStatsViewModel {
 
         self.museManualCookieHeader = userDefaults.string(forKey: "agy_museManualCookieHeader") ?? ""
         self.geminiWebManualCookieHeader = userDefaults.string(forKey: "agy_geminiWebManualCookieHeader") ?? ""
+
+        if let savedProfile = userDefaults.string(forKey: "agy_geminiWebCostProfile"),
+           let parsedProfile = GeminiWebCostProfile(rawValue: savedProfile) {
+            self.geminiWebCostProfile = parsedProfile
+        } else {
+            self.geminiWebCostProfile = .neonLow
+        }
+
+        if let rawCustomRate = userDefaults.object(forKey: "agy_geminiWebCustomDollarsPer1000Gxu") as? NSNumber,
+           rawCustomRate.doubleValue > 0 {
+            self.geminiWebCustomDollarsPer1000Gxu = max(0.01, (rawCustomRate.doubleValue * 100.0).rounded() / 100.0)
+        } else {
+            self.geminiWebCustomDollarsPer1000Gxu = GeminiWebCostProfile.neonLow.defaultDollarsPer1000Gxu
+        }
+
+        self.geminiWebCostLedger = GeminiWebQuotaService.loadCostLedger(userDefaults: userDefaults)
         
         let savedTheme = userDefaults.string(forKey: "agy_selectedTheme")
         if let savedTheme, let theme = AppTheme(rawValue: savedTheme) {
@@ -1228,6 +1327,9 @@ public final class AgyStatsViewModel {
         if let persistedGeminiWeb = GeminiWebQuotaService.loadPersistedQuota(userDefaults: userDefaults) {
             self.geminiWebQuota = persistedGeminiWeb
             self.geminiWebFetchStatus = .connected
+            if self.geminiWebCostLedger.sampleCount == 0 {
+                _ = self.recordGeminiWebQuotaSnapshot(persistedGeminiWeb, at: persistedGeminiWeb.lastUpdated)
+            }
         }
         reconcileDismissedConsumerEmails()
     }
@@ -2108,6 +2210,9 @@ public final class AgyStatsViewModel {
             self.lastGeminiWebRefreshAt = Date()
             if let q = result.quota {
                 self.geminiWebQuota = q
+                if result.status == .connected {
+                    _ = self.recordGeminiWebQuotaSnapshot(q, at: q.lastUpdated)
+                }
             }
             self.geminiWebFetchStatus = result.status
             self.isRefreshingGeminiWeb = false

@@ -1718,6 +1718,226 @@ public struct OverviewTabView: View {
             }
         }
         .themedCardStyle(theme: theme)
+
+        if let quota, (quota.fiveHour != nil || quota.weekly != nil) {
+            geminiWebCostEstimatorCard(quota: quota, accent: geminiAccent)
+        }
+    }
+
+    private func geminiWebCostEstimatorCard(
+        quota: GeminiWebQuotaInfo,
+        accent: Color
+    ) -> some View {
+        let rate = viewModel.geminiWebEffectiveDollarsPer1000Gxu
+        let todayCredits = viewModel.geminiWebTodayCredits
+        let todayCost = viewModel.geminiWebTodayEstimatedCost
+        let fiveHourCredits = quota.fiveHour?.usedCredits
+        let fiveHourCost = fiveHourCredits.map { GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: rate) }
+        let weeklyCredits = quota.weekly?.usedCredits
+        let weeklyCost = weeklyCredits.map { GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: rate) }
+        let sevenDayCredits = viewModel.geminiWebLast7DaysCredits
+        let sevenDayCost = viewModel.geminiWebLast7DaysEstimatedCost
+
+        return VStack(spacing: 0) {
+            // Header: Model Identity + Profile Switcher
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 6, height: 6)
+
+                Text("GEMINI WEB NEON")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(1)
+
+                pillBadge("EST. API VALUE", foreground: theme.costGreen, background: theme.costGreen.opacity(0.14))
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 1.5) {
+                    ForEach(GeminiWebCostProfile.allCases) { profile in
+                        let isSelected = (viewModel.geminiWebCostProfile == profile)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                viewModel.geminiWebCostProfile = profile
+                            }
+                        } label: {
+                            Text(profile.shortLabel)
+                                .font(.system(size: 8.5, weight: isSelected ? .bold : .medium, design: .rounded))
+                                .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 4.5)
+                                        .fill(isSelected ? theme.cardFillHovered : Color.clear)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4.5)
+                                        .stroke(isSelected ? theme.cardStroke : Color.clear, lineWidth: 0.5)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 4.5))
+                        }
+                        .buttonStyle(.plain)
+                        .help(profile.caption)
+                    }
+                }
+                .padding(2)
+                .background(RoundedRectangle(cornerRadius: 6).fill(theme.surfaceSecondary))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(theme.cardStroke.opacity(0.55), lineWidth: 0.5))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            Rectangle().fill(theme.divider).frame(height: 1)
+
+            // 3-Column Metrics Grid: Today (Delta), 5h Pool, Weekly Pool
+            HStack(spacing: 0) {
+                geminiWebMetricColumn(
+                    label: "TODAY (Δ)",
+                    cost: todayCost,
+                    credits: todayCredits,
+                    valueColor: todayCost > 0.005 ? theme.costGreen : theme.textPrimary,
+                    placeholderWhenZero: viewModel.geminiWebCostLedger.sampleCount <= 1 ? "Tracking Δ…" : nil
+                )
+
+                Rectangle()
+                    .fill(theme.divider)
+                    .frame(width: 1)
+                    .padding(.vertical, 6)
+
+                geminiWebMetricColumn(
+                    label: "5H POOL",
+                    cost: fiveHourCost,
+                    credits: fiveHourCredits,
+                    valueColor: accent
+                )
+
+                Rectangle()
+                    .fill(theme.divider)
+                    .frame(width: 1)
+                    .padding(.vertical, 6)
+
+                geminiWebMetricColumn(
+                    label: "WEEKLY POOL",
+                    cost: weeklyCost,
+                    credits: weeklyCredits,
+                    valueColor: theme.textPrimary
+                )
+            }
+            .padding(.vertical, 9)
+
+            // Optional inline Custom $/1k GXU calibration row
+            if viewModel.geminiWebCostProfile == .custom {
+                Rectangle().fill(theme.divider).frame(height: 1)
+
+                HStack(spacing: 8) {
+                    Text("Rate ($ / 1k GXU)")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                    Spacer()
+                    TextField(
+                        "1.50",
+                        value: Binding(
+                            get: { viewModel.geminiWebCustomDollarsPer1000Gxu },
+                            set: { viewModel.geminiWebCustomDollarsPer1000Gxu = $0 }
+                        ),
+                        format: .number.precision(.fractionLength(0...2))
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 10, design: .monospaced))
+                    .frame(width: 64)
+                    .multilineTextAlignment(.trailing)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+            }
+
+            Rectangle().fill(theme.divider).frame(height: 1)
+
+            // Footer: Active calibration rate, 7d delta, and Reset button
+            HStack(spacing: 6) {
+                Text(String(format: "$%.2f/1k GXU · Neon $3/$15", rate))
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundStyle(theme.textTertiary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if sevenDayCredits > 0 {
+                    Text(String(format: "7d Δ: $%.2f", sevenDayCost))
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(theme.costGreen)
+                }
+
+                if viewModel.geminiWebCostLedger.totalTrackedCredits > 0 {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            viewModel.resetGeminiWebCostLedger()
+                        }
+                    } label: {
+                        Text("Reset Δ")
+                            .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(theme.textSecondary)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(theme.surfaceSecondary))
+                            .overlay(Capsule().stroke(theme.cardStroke, lineWidth: 0.5))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear tracked daily/7-day GXU delta history and re-anchor to the current snapshot")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+        }
+        .themedCardStyle(theme: theme)
+    }
+
+    private func geminiWebMetricColumn(
+        label: String,
+        cost: Double?,
+        credits: Double?,
+        valueColor: Color,
+        placeholderWhenZero: String? = nil
+    ) -> some View {
+        VStack(spacing: 2.5) {
+            Text(label)
+                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                .foregroundStyle(theme.textTertiary)
+                .lineLimit(1)
+
+            if let cost {
+                Text(String(format: "$%.2f", cost))
+                    .font(.system(size: 13.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(valueColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            } else {
+                Text("—")
+                    .font(.system(size: 13.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(theme.textTertiary)
+            }
+
+            if let credits, credits > 0.4 {
+                Text(GeminiWebCostLedger.formatGxu(credits))
+                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(theme.textSecondary)
+                    .lineLimit(1)
+            } else if let placeholder = placeholderWhenZero {
+                Text(placeholder)
+                    .font(.system(size: 8.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(theme.textTertiary)
+                    .lineLimit(1)
+            } else {
+                Text(credits != nil ? "0 GXU" : "—")
+                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(theme.textTertiary)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 4)
     }
 
     private func geminiWebWindowSection(

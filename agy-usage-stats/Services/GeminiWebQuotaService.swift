@@ -125,6 +125,7 @@ nonisolated public enum GeminiWebQuotaService {
 
     private static let persistedQuotaDefaultsKey = "agy_lastKnownGeminiWebQuota"
     private static let querySignatureDefaultsKey = "agy_geminiWebQuerySignature"
+    private static let persistedCostLedgerDefaultsKey = "agy_geminiWebCostLedger"
 
     private static let fetchCacheTTL: TimeInterval = 60.0
     private static let autoCookieCacheTTL: TimeInterval = 1800.0 // 30 minutes
@@ -232,6 +233,24 @@ nonisolated public enum GeminiWebQuotaService {
             return nil
         }
         return raw
+    }
+
+    public static func saveCostLedger(_ ledger: GeminiWebCostLedger, userDefaults: UserDefaults = defaultStore) {
+        if let data = try? JSONEncoder().encode(ledger) {
+            userDefaults.set(data, forKey: persistedCostLedgerDefaultsKey)
+        }
+    }
+
+    public static func loadCostLedger(userDefaults: UserDefaults = defaultStore) -> GeminiWebCostLedger {
+        guard let data = userDefaults.data(forKey: persistedCostLedgerDefaultsKey),
+              let decoded = try? JSONDecoder().decode(GeminiWebCostLedger.self, from: data) else {
+            return .empty
+        }
+        return decoded
+    }
+
+    public static func clearCostLedger(userDefaults: UserDefaults = defaultStore) {
+        userDefaults.removeObject(forKey: persistedCostLedgerDefaultsKey)
     }
 
     public static func normalizeManualCookieHeader(_ raw: String?) -> String? {

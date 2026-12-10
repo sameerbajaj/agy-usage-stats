@@ -774,6 +774,7 @@ nonisolated public struct ModelCostInfo: Identifiable, Codable, Hashable, Sendab
             ModelCostInfo(name: "Gemini 4 Neon (High)", inputPricePerMillion: 3.00, outputPricePerMillion: 15.00, cachedInputPricePerMillion: 0.15, tier: .high),
             ModelCostInfo(name: "Gemini 4 Neon (XHigh)", inputPricePerMillion: 3.00, outputPricePerMillion: 15.00, cachedInputPricePerMillion: 0.15, tier: .high),
             ModelCostInfo(name: "Orchestrator (Neon)", inputPricePerMillion: 3.00, outputPricePerMillion: 15.00, cachedInputPricePerMillion: 0.15, tier: .high),
+            ModelCostInfo(name: "Gemini Web Neon (Low)", inputPricePerMillion: 3.00, outputPricePerMillion: 15.00, cachedInputPricePerMillion: 0.15, tier: .low),
 
             // Gemini 4 Hydrogen: Google Gemini API Standard tier pricing.
             // Rates are per 1M tokens; cached input is implicit caching.
@@ -865,6 +866,9 @@ nonisolated public func canonicalModelDisplayName(from rawName: String) -> Strin
     }
     let lower = name.lowercased()
     if lower.contains("neon") {
+        if lower.contains("web") {
+            return "Gemini Web Neon"
+        }
         return "Gemini 4 Neon"
     } else if lower.contains("hydrogen") {
         return "Gemini 4 Hydrogen"
@@ -1224,6 +1228,23 @@ nonisolated public struct GeminiWebWindowQuota: Codable, Equatable, Hashable, Se
         remainingFraction * 100.0
     }
 
+    /// Total GXU credit pool size, using the explicit server limit when available or inferring it from `remaining` and `percentUsed`.
+    public var effectiveLimit: Double? {
+        if let limit, limit > 0 {
+            return limit
+        }
+        guard let remaining, remaining >= 0 else { return nil }
+        let remFrac = remainingFraction
+        guard remFrac > 0.001 else { return nil }
+        return (remaining / remFrac).rounded()
+    }
+
+    /// Estimated GXU credits consumed in this window (`effectiveLimit - remaining`).
+    public var usedCredits: Double? {
+        guard let remaining, let total = effectiveLimit, total >= 0 else { return nil }
+        return max(0.0, total - remaining)
+    }
+
     public func compactCountdown(now: Date = Date()) -> String? {
         guard let resetsAt else { return nil }
         let diff = resetsAt.timeIntervalSince(now)
@@ -1334,6 +1355,206 @@ nonisolated public struct GeminiWebQuotaInfo: Codable, Equatable, Hashable, Send
             weekly: weekly?.normalizedForCurrentTime(now: now),
             lastUpdated: lastUpdated
         )
+    }
+}
+
+// MARK: - Gemini Web Neon GXU-Delta Cost Estimator
+
+nonisolated public enum GeminiWebCostProfile: String, Codable, CaseIterable, Identifiable, Sendable {
+    case neonLow = "Gemini Web Neon (Low)"
+    case neonTask = "Gemini Web Neon (Task)"
+    case custom = "Custom"
+
+    public var id: String { rawValue }
+
+    public var modelDisplayName: String {
+        "Gemini Web Neon"
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .neonLow: return "Low"
+        case .neonTask: return "Task"
+        case .custom: return "Custom"
+        }
+    }
+
+    /// Calibrated API-equivalent USD per 1,000 GXU credits based on Gemini 4 Neon pricing ($3/M input, $0.15/M cached, $15/M output incl. thinking)
+    /// and observed Gemini Web GXU pool capacities (~2,400 GXU / 5h, ~48,384 GXU / 7d on Pro).
+    public var defaultDollarsPer1000Gxu: Double {
+        switch self {
+        case .neonLow: return 1.50
+        case .neonTask: return 2.50
+        case .custom: return 1.50
+        }
+    }
+
+    public var caption: String {
+        switch self {
+        case .neonLow: return "Chat default · $1.50 / 1k GXU"
+        case .neonTask: return "Elevated thinking · $2.50 / 1k GXU"
+        case .custom: return "Custom $/1k GXU calibration"
+        }
+    }
+}
+
+nonisolated public struct GeminiWebCostLedger: Codable, Equatable, Sendable {
+    public var lastAccountKey: String?
+    public var lastPoolKey: String?
+    public var lastRemainingCredits: Double?
+    public var lastUsedCredits: Double?
+    public var lastResetsAt: Date?
+    public var lastSampledAt: Date?
+    public var dailyCreditsByDayKey: [String: Double]
+    public var totalTrackedCredits: Double
+    public var sampleCount: Int
+
+    public init(
+        lastAccountKey: String? = nil,
+        lastPoolKey: String? = nil,
+        lastRemainingCredits: Double? = nil,
+        lastUsedCredits: Double? = nil,
+        lastResetsAt: Date? = nil,
+        lastSampledAt: Date? = nil,
+        dailyCreditsByDayKey: [String: Double] = [:],
+        totalTrackedCredits: Double = 0.0,
+        sampleCount: Int = 0
+    ) {
+        self.lastAccountKey = lastAccountKey
+        self.lastPoolKey = lastPoolKey
+        self.lastRemainingCredits = lastRemainingCredits
+        self.lastUsedCredits = lastUsedCredits
+        self.lastResetsAt = lastResetsAt
+        self.lastSampledAt = lastSampledAt
+        self.dailyCreditsByDayKey = dailyCreditsByDayKey
+        self.totalTrackedCredits = totalTrackedCredits
+        self.sampleCount = sampleCount
+    }
+
+    public static let empty = GeminiWebCostLedger()
+
+    /// Records a live `GeminiWebQuotaInfo` snapshot, computing the positive GXU credit burn since the previous observation.
+    /// Prefers the 7-day (`GXU_WEEKLY`) pool for unbroken high-resolution accumulation and falls back to the 5-hour pool.
+    /// Returns the newly recorded positive GXU credit delta (0 on initial anchor or account switch).
+    @discardableResult
+    public mutating func recordSnapshot(
+        _ quota: GeminiWebQuotaInfo,
+        at now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> Double {
+        let normalized = quota.normalizedForCurrentTime(now: now)
+        let selected: (poolKey: String, window: GeminiWebWindowQuota)? = {
+            if let weekly = normalized.weekly, weekly.remaining != nil {
+                return ("weekly", weekly)
+            }
+            if let fiveHour = normalized.fiveHour, fiveHour.remaining != nil {
+                return ("fiveHour", fiveHour)
+            }
+            return nil
+        }()
+
+        guard let selected, let currentRemaining = selected.window.remaining else {
+            return 0.0
+        }
+
+        let currentUsed = selected.window.usedCredits ?? 0.0
+        let accountKey = normalized.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedAccount = (accountKey?.isEmpty == false) ? accountKey! : "default"
+
+        defer {
+            self.lastAccountKey = normalizedAccount
+            self.lastPoolKey = selected.poolKey
+            self.lastRemainingCredits = currentRemaining
+            self.lastUsedCredits = currentUsed
+            self.lastResetsAt = selected.window.resetsAt
+            self.lastSampledAt = now
+            self.sampleCount += 1
+        }
+
+        // Initial anchor, account switch, or pool switch: seed baseline without attributing prior multi-day carry-over to Today.
+        guard let prevRemaining = lastRemainingCredits,
+              lastAccountKey == normalizedAccount,
+              lastPoolKey == selected.poolKey else {
+            return 0.0
+        }
+
+        let resetAdvanced: Bool = {
+            guard let prevReset = lastResetsAt, let newReset = selected.window.resetsAt else {
+                return false
+            }
+            return newReset.timeIntervalSince(prevReset) > 600.0
+        }()
+
+        let remainingJumpedUp = currentRemaining > prevRemaining + 1.0
+        let rawDelta: Double
+        if resetAdvanced || remainingJumpedUp {
+            // Window rolled over: any burn already present in the new window is fresh spend.
+            rawDelta = max(0.0, currentUsed)
+        } else {
+            // Same window: exact remainingCredits delta avoids percentageUsed rounding jitter.
+            rawDelta = max(0.0, prevRemaining - currentRemaining)
+        }
+
+        guard rawDelta >= 0.5 else {
+            return 0.0
+        }
+
+        let key = Self.dayKey(for: now, calendar: calendar)
+        dailyCreditsByDayKey[key, default: 0.0] += rawDelta
+        totalTrackedCredits += rawDelta
+        pruneOldDays(relativeTo: now, keepDays: 90, calendar: calendar)
+        return rawDelta
+    }
+
+    public func todayCredits(now: Date = Date(), calendar: Calendar = .current) -> Double {
+        let key = Self.dayKey(for: now, calendar: calendar)
+        return dailyCreditsByDayKey[key] ?? 0.0
+    }
+
+    public func credits(forLastDays days: Int, now: Date = Date(), calendar: Calendar = .current) -> Double {
+        guard days > 0 else { return 0.0 }
+        var total = 0.0
+        for offset in 0..<days {
+            if let dayDate = calendar.date(byAdding: .day, value: -offset, to: now) {
+                let key = Self.dayKey(for: dayDate, calendar: calendar)
+                total += dailyCreditsByDayKey[key] ?? 0.0
+            }
+        }
+        return total
+    }
+
+    public func last7DaysCredits(now: Date = Date(), calendar: Calendar = .current) -> Double {
+        credits(forLastDays: 7, now: now, calendar: calendar)
+    }
+
+    public static func estimatedUSD(forCredits credits: Double, dollarsPer1000Gxu: Double) -> Double {
+        guard credits > 0, dollarsPer1000Gxu > 0 else { return 0.0 }
+        return (credits / 1000.0) * dollarsPer1000Gxu
+    }
+
+    public static func formatGxu(_ credits: Double) -> String {
+        let rounded = max(0.0, credits).rounded()
+        if rounded >= 10_000 {
+            return String(format: "%.1fk GXU", rounded / 1000.0)
+        }
+        let intVal = Int(rounded)
+        if intVal >= 1_000 {
+            let thousands = intVal / 1_000
+            let remainder = intVal % 1_000
+            return String(format: "%d,%03d GXU", thousands, remainder)
+        }
+        return "\(intVal) GXU"
+    }
+
+    public static func dayKey(for date: Date, calendar: Calendar = .current) -> String {
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 1, comps.day ?? 1)
+    }
+
+    private mutating func pruneOldDays(relativeTo now: Date, keepDays: Int, calendar: Calendar) {
+        guard let cutoffDate = calendar.date(byAdding: .day, value: -keepDays, to: now) else { return }
+        let cutoffKey = Self.dayKey(for: cutoffDate, calendar: calendar)
+        dailyCreditsByDayKey = dailyCreditsByDayKey.filter { $0.key >= cutoffKey }
     }
 }
 

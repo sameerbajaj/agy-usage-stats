@@ -901,6 +901,57 @@ struct SettingsTabView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                 }
+
+                settingsDivider
+                settingsRow(
+                    "Cost Profile",
+                    subtitle: viewModel.geminiWebCostProfile.caption
+                ) {
+                    Picker("", selection: $viewModel.geminiWebCostProfile) {
+                        ForEach(GeminiWebCostProfile.allCases) { profile in
+                            Text(profile.shortLabel).tag(profile)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .controlSize(.small)
+                }
+
+                if viewModel.geminiWebCostProfile == .custom {
+                    settingsDivider
+                    settingsRow("Rate ($ / 1k GXU)", subtitle: "Gemini Web Neon calibration") {
+                        TextField(
+                            "1.50",
+                            value: $viewModel.geminiWebCustomDollarsPer1000Gxu,
+                            format: .number.precision(.fractionLength(0...2))
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 10, design: .monospaced))
+                        .frame(width: 68)
+                        .multilineTextAlignment(.trailing)
+                        .controlSize(.small)
+                    }
+                    .padding(.leading, 8)
+                }
+
+                if viewModel.geminiWebCostLedger.totalTrackedCredits > 0 {
+                    settingsDivider
+                    settingsRow(
+                        "Tracked Delta",
+                        subtitle: String(
+                            format: "Today: %@ · 7d: $%.2f",
+                            GeminiWebCostLedger.formatGxu(viewModel.geminiWebTodayCredits),
+                            viewModel.geminiWebLast7DaysEstimatedCost
+                        )
+                    ) {
+                        Button("Reset Δ") {
+                            viewModel.resetGeminiWebCostLedger()
+                        }
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(theme.dangerRed)
+                        .buttonStyle(.plain)
+                    }
+                }
             }
         }
 
