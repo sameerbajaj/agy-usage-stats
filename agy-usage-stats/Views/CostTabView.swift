@@ -868,6 +868,7 @@ struct CostTabView: View {
                                 Capsule()
                                     .fill(metricType == metric ? theme.geminiAccent.opacity(0.14) : Color.clear)
                             )
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .lineLimit(1)
@@ -899,6 +900,7 @@ struct CostTabView: View {
                                 Capsule()
                                     .fill(timeScope == scope ? theme.surfacePrimary : Color.clear)
                             )
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .lineLimit(1)
@@ -929,6 +931,7 @@ struct CostTabView: View {
                         Capsule()
                             .fill(splitByAccountType ? Color.blue.opacity(0.12) : theme.surfaceSecondary)
                     )
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }

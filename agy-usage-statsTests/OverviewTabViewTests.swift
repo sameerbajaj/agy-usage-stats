@@ -396,5 +396,154 @@ struct OverviewTabViewTests {
         // When no subscription tabs exist, "auto" falls back to "all"
         #expect(OverviewTabView.resolveSelectedTabId(storedId: "auto", primaryTabs: [.gcp(project: "p"), .all], overflowSubscriptions: []) == "all")
     }
+
+    // MARK: - 6. Gemini Weekly Reset Start Date & Since Reset Filtering
+
+    @Test func testGeminiWeeklyResetStartDate() {
+        let iso = ISO8601DateFormatter()
+        let now = iso.date(from: "2026-12-11T15:00:00Z")!
+        let geminiReset = now.addingTimeInterval(1.0 * 86400.0) // 1 day left -> started 6 days ago
+        let claudeReset = now.addingTimeInterval(4.0 * 86400.0) // 4 days left -> started 3 days ago
+
+        let geminiBucket = AgyQuotaBucket(
+            bucketId: "weekly",
+            displayName: "Weekly",
+            remainingFraction: 0.42,
+            resetDescription: "Resets in 1d",
+            disabled: false,
+            resetTime: iso.string(from: geminiReset),
+            isTimerStarted: true
+        )
+        let claudeBucket = AgyQuotaBucket(
+            bucketId: "weekly",
+            displayName: "Weekly",
+            remainingFraction: 0.70,
+            resetDescription: "Resets in 4d",
+            disabled: false,
+            resetTime: iso.string(from: claudeReset),
+            isTimerStarted: true
+        )
+
+        // Active Gemini weekly bucket returns resetDate - 7 days (ignoring Claude & GPT)
+        let quota = AgyQuotaInfo(groups: [
+            AgyQuotaGroup(displayName: "Claude & GPT", buckets: [claudeBucket]),
+            AgyQuotaGroup(displayName: "Gemini 4 Neon", buckets: [geminiBucket])
+        ])
+        let startDate = OverviewTabView.geminiWeeklyResetStartDate(from: quota, now: now)
+        #expect(startDate != nil)
+        #expect(abs(startDate!.timeIntervalSince(geminiReset.addingTimeInterval(-7.0 * 86400.0))) < 1.0)
+
+        // Claude-only quota returns nil (Since Reset is Gemini-only)
+        let claudeOnlyQuota = AgyQuotaInfo(groups: [
+            AgyQuotaGroup(displayName: "Claude & GPT", buckets: [claudeBucket])
+        ])
+        #expect(OverviewTabView.geminiWeeklyResetStartDate(from: claudeOnlyQuota, now: now) == nil)
+
+        // Idle timer returns nil
+        let idleBucket = AgyQuotaBucket(
+            bucketId: "weekly",
+            displayName: "Weekly",
+            remainingFraction: 1.0,
+            resetDescription: nil,
+            disabled: false,
+            resetTime: iso.string(from: now.addingTimeInterval(7.0 * 86400.0)),
+            isTimerStarted: false
+        )
+        let idleQuota = AgyQuotaInfo(groups: [
+            AgyQuotaGroup(displayName: "Gemini 4 Neon", buckets: [idleBucket])
+        ])
+        #expect(OverviewTabView.geminiWeeklyResetStartDate(from: idleQuota, now: now) == nil)
+
+        // Disabled bucket returns nil
+        let disabledBucket = AgyQuotaBucket(
+            bucketId: "weekly",
+            displayName: "Weekly",
+            remainingFraction: 0.5,
+            resetDescription: "Disabled",
+            disabled: true,
+            resetTime: iso.string(from: geminiReset),
+            isTimerStarted: true
+        )
+        let disabledQuota = AgyQuotaInfo(groups: [
+            AgyQuotaGroup(displayName: "Gemini 4 Neon", buckets: [disabledBucket])
+        ])
+        #expect(OverviewTabView.geminiWeeklyResetStartDate(from: disabledQuota, now: now) == nil)
+
+        // Nil quota returns nil
+        #expect(OverviewTabView.geminiWeeklyResetStartDate(from: nil, now: now) == nil)
+    }
+
+    @Test func testSinceResetBucketFilteringAndMetrics() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let startOfDay0 = calendar.date(from: DateComponents(year: 2026, month: 12, day: 1))!
+
+        var buckets: [UsageTimeBucket] = []
+        for i in 0..<11 {
+            let dayDate = calendar.date(byAdding: .day, value: i, to: startOfDay0)!
+            buckets.append(
+                UsageTimeBucket(
+                    periodKey: "2026-12-\(String(format: "%02d", i + 1))",
+                    label: "Dec \(i + 1)",
+                    shortLabel: "Dec \(i + 1)",
+                    date: dayDate,
+                    queryCount: 5,
+                    totalCost: 3.0,
+                    inputTokens: 100_000,
+                    outputTokens: 0,
+                    modelBreakdown: [:],
+                    modelQueryBreakdown: [:],
+                    gcpCost: 0,
+                    quotaCost: 3.0,
+                    accountCostBreakdown: ["user@gmail.com": 3.0],
+                    accountQueryBreakdown: ["user@gmail.com": 5],
+                    accountModelBreakdown: ["user@gmail.com": ["Gemini 4 Neon (High)": 3.0]],
+                    accountTokenBreakdown: ["user@gmail.com": 100_000],
+                    gcpModelBreakdown: [:],
+                    quotaModelBreakdown: [:],
+                    gcpInputTokens: 0,
+                    gcpOutputTokens: 0,
+                    quotaInputTokens: 100_000,
+                    quotaOutputTokens: 0,
+                    gcpQueryCount: 0,
+                    quotaQueryCount: 5
+                )
+            )
+        }
+
+        // Reset started 6 days ago (Dec 5 at 14:30 UTC) -> includes Dec 5..Dec 11 (7 calendar days)
+        let sixDaysAgo = calendar.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 14, minute: 30))!
+        let sixDayBuckets = OverviewTabView.filterBuckets(for: .sinceReset, in: buckets, sinceDate: sixDaysAgo, calendar: calendar)
+        #expect(sixDayBuckets.count == 7)
+        #expect(sixDayBuckets.first?.id == "2026-12-05")
+        #expect(sixDayBuckets.last?.id == "2026-12-11")
+
+        let metrics6d = OverviewTabView.accountSummaryMetrics(
+            emailKey: "user@gmail.com",
+            timeframe: .sinceReset,
+            allBuckets: buckets,
+            sinceDate: sixDaysAgo,
+            calendar: calendar
+        )
+        #expect(abs(metrics6d.cost - 21.0) < 0.0001)
+        #expect(metrics6d.queries == 35)
+        #expect(metrics6d.tokens == 700_000)
+
+        // Reset started 2 days ago (Dec 9) -> includes Dec 9, 10, 11 (3 days)
+        let twoDaysAgo = calendar.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 9))!
+        let twoDayBuckets = OverviewTabView.filterBuckets(for: .sinceReset, in: buckets, sinceDate: twoDaysAgo, calendar: calendar)
+        #expect(twoDayBuckets.count == 3)
+        #expect(twoDayBuckets.first?.id == "2026-12-09")
+
+        // Reset started today (Dec 11) -> includes only Dec 11 (1 day)
+        let todayReset = calendar.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 8))!
+        let sameDayBuckets = OverviewTabView.filterBuckets(for: .sinceReset, in: buckets, sinceDate: todayReset, calendar: calendar)
+        #expect(sameDayBuckets.count == 1)
+        #expect(sameDayBuckets.first?.id == "2026-12-11")
+
+        // Nil sinceDate falls back cleanly to suffix(7)
+        let fallbackBuckets = OverviewTabView.filterBuckets(for: .sinceReset, in: buckets, sinceDate: nil, calendar: calendar)
+        #expect(fallbackBuckets.count == 7)
+    }
 }
 

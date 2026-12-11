@@ -14,6 +14,7 @@ public struct OverviewTabView: View {
 
     public enum CostTimeframe: String, CaseIterable, Identifiable {
         case today = "Today"
+        case sinceReset = "Since Reset"
         case week = "Last 7 Days"
         case month = "Last 30 Days"
         case all = "All Costs"
@@ -23,6 +24,7 @@ public struct OverviewTabView: View {
         var compactLabel: String {
             switch self {
             case .today: return "Today"
+            case .sinceReset: return "Since Reset"
             case .week: return "7d"
             case .month: return "30d"
             case .all: return "All"
@@ -42,6 +44,7 @@ public struct OverviewTabView: View {
     @AppStorage("agy_selectedAccountTabId") private var selectedAccountTabId: String = "auto"
     @State private var selectedBucketId: String? = nil
     @State private var hoveredBucketId: String? = nil
+    @State private var hoveredTimeframe: CostTimeframe? = nil
 
     private static let museResetDateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -87,13 +90,51 @@ public struct OverviewTabView: View {
 
     // MARK: - Static Computation Helpers (Tested & Shared)
 
-    public static func filterBuckets(for timeframe: CostTimeframe, in allBuckets: [UsageTimeBucket]) -> [UsageTimeBucket] {
+    public static func isGeminiQuotaGroup(_ displayName: String) -> Bool {
+        let lower = displayName.lowercased()
+        if lower.contains("claude") || lower.contains("gpt") || lower.contains("anthropic") || lower.contains("openai") || lower.contains("sonnet") || lower.contains("opus") {
+            return false
+        }
+        return lower.contains("gemini") || lower.contains("neon") || lower.contains("hydrogen") || lower.contains("carbon") || lower.contains("argon")
+    }
+
+    public static func geminiWeeklyResetStartDate(from quota: AgyQuotaInfo?, now: Date = Date()) -> Date? {
+        guard let normalized = quota?.normalizedForCurrentTime(now: now) else { return nil }
+        let weekDuration: TimeInterval = 7.0 * 86400.0
+        for group in normalized.groups where isGeminiQuotaGroup(group.displayName) {
+            for bucket in group.buckets where !bucket.disabled && bucket.isWeeklyBucket {
+                guard !bucket.isWindowTimerIdle(now: now),
+                      let resetDate = bucket.parsedResetDate,
+                      resetDate > now else {
+                    continue
+                }
+                let startDate = resetDate.addingTimeInterval(-weekDuration)
+                if startDate <= now {
+                    return startDate
+                }
+            }
+        }
+        return nil
+    }
+
+    public static func filterBuckets(
+        for timeframe: CostTimeframe,
+        in allBuckets: [UsageTimeBucket],
+        sinceDate: Date? = nil,
+        calendar: Calendar = .current
+    ) -> [UsageTimeBucket] {
         switch timeframe {
         case .today:
             if let last = allBuckets.last {
                 return [last]
             }
             return []
+        case .sinceReset:
+            guard let sinceDate else {
+                return Array(allBuckets.suffix(7))
+            }
+            let startDay = calendar.startOfDay(for: sinceDate)
+            return allBuckets.filter { calendar.startOfDay(for: $0.date) >= startDay }
         case .week:
             return Array(allBuckets.suffix(7))
         case .month:
@@ -274,9 +315,11 @@ public struct OverviewTabView: View {
         allBuckets: [UsageTimeBucket],
         pinnedBucket: UsageTimeBucket? = nil,
         summaryTotalCost: Double? = nil,
-        summaryTotalQueries: Int? = nil
+        summaryTotalQueries: Int? = nil,
+        sinceDate: Date? = nil,
+        calendar: Calendar = .current
     ) -> (cost: Double, tokens: Int, queries: Int, modelBreakdown: [String: Double]) {
-        let filtered = filterBuckets(for: timeframe, in: allBuckets)
+        let filtered = filterBuckets(for: timeframe, in: allBuckets, sinceDate: sinceDate, calendar: calendar)
         let sourceBuckets = pinnedBucket.map { [$0] } ?? filtered
 
         var cost = sourceBuckets.reduce(0.0) { $0 + accountCost(in: $1, emailKey: emailKey) }
@@ -306,6 +349,9 @@ public struct OverviewTabView: View {
         let activeTabId: String
         let selection: ResolvedTabSelection
         let accountFilter: AccountFilter
+        let geminiResetStartDate: Date?
+        let availableTimeframes: [CostTimeframe]
+        let effectiveTimeframe: CostTimeframe
         let activeBuckets: [UsageTimeBucket]
         let pinnedBucket: UsageTimeBucket?
         let hoveredBucket: UsageTimeBucket?
@@ -356,7 +402,25 @@ public struct OverviewTabView: View {
             accountFilter = .all
         }
 
-        let buckets = Self.filterBuckets(for: selectedTimeframe, in: viewModel.stats.dailyUsage)
+        let geminiResetStartDate: Date?
+        if case .subscription(let summary) = selection {
+            let quota = summary.isActive ? (viewModel.stats.quotaInfo ?? summary.quotaInfo) : summary.quotaInfo
+            geminiResetStartDate = Self.geminiWeeklyResetStartDate(from: quota)
+        } else {
+            geminiResetStartDate = nil
+        }
+        let availableTimeframes: [CostTimeframe] = geminiResetStartDate != nil
+            ? [.today, .sinceReset, .week, .month, .all]
+            : [.today, .week, .month, .all]
+        let effectiveTimeframe: CostTimeframe = (selectedTimeframe == .sinceReset && geminiResetStartDate == nil)
+            ? .today
+            : selectedTimeframe
+
+        let buckets = Self.filterBuckets(
+            for: effectiveTimeframe,
+            in: viewModel.stats.dailyUsage,
+            sinceDate: geminiResetStartDate
+        )
         let pinned = Self.pinnedBucket(for: selectedBucketId, in: buckets)
         let hovered: UsageTimeBucket? = hoveredBucketId.flatMap { hid in buckets.first(where: { $0.id == hid }) }
         let inspected = hovered ?? pinned
@@ -389,13 +453,14 @@ public struct OverviewTabView: View {
         case .subscription(let summary):
             let metrics = Self.accountSummaryMetrics(
                 emailKey: summary.id,
-                timeframe: selectedTimeframe,
+                timeframe: effectiveTimeframe,
                 allBuckets: viewModel.stats.dailyUsage,
                 pinnedBucket: pinned,
                 summaryTotalCost: summary.totalCost,
-                summaryTotalQueries: summary.totalQueries
+                summaryTotalQueries: summary.totalQueries,
+                sinceDate: geminiResetStartDate
             )
-            if pinned == nil && selectedTimeframe == .today && buckets.isEmpty {
+            if pinned == nil && effectiveTimeframe == .today && buckets.isEmpty {
                 cost = max(metrics.cost, summary.todayCost)
                 queries = max(metrics.queries, summary.todayQueries)
             } else {
@@ -419,9 +484,9 @@ public struct OverviewTabView: View {
                 breakdown = Self.bucketModelBreakdown(pinned, account: .gcp)
             } else {
                 let aggGcp = buckets.aggregatedGcpCost
-                if selectedTimeframe == .all && viewModel.stats.gcpTotalCost > aggGcp {
+                if effectiveTimeframe == .all && viewModel.stats.gcpTotalCost > aggGcp {
                     cost = viewModel.stats.gcpTotalCost
-                } else if selectedTimeframe == .today && buckets.isEmpty {
+                } else if effectiveTimeframe == .today && buckets.isEmpty {
                     cost = viewModel.stats.gcpTodayCost
                 } else {
                     cost = aggGcp
@@ -439,19 +504,19 @@ public struct OverviewTabView: View {
                 breakdown = Self.bucketModelBreakdown(pinned, account: .all)
             } else {
                 let aggTotal = buckets.aggregatedTotalCost
-                if selectedTimeframe == .all && viewModel.stats.totalCostEstimate > aggTotal {
+                if effectiveTimeframe == .all && viewModel.stats.totalCostEstimate > aggTotal {
                     cost = viewModel.stats.totalCostEstimate
                 } else {
                     cost = aggTotal
                 }
                 let aggTokens = buckets.aggregatedInputTokens + buckets.aggregatedOutputTokens
-                if selectedTimeframe == .all && aggTokens == 0 && viewModel.stats.totalQueries > 0 {
+                if effectiveTimeframe == .all && aggTokens == 0 && viewModel.stats.totalQueries > 0 {
                     tokens = viewModel.stats.totalQueries * 85_000
                 } else {
                     tokens = aggTokens
                 }
                 let aggQueries = buckets.aggregatedQueryCount
-                queries = (selectedTimeframe == .all) ? max(viewModel.stats.totalQueries, aggQueries) : aggQueries
+                queries = (effectiveTimeframe == .all) ? max(viewModel.stats.totalQueries, aggQueries) : aggQueries
                 breakdown = buckets.aggregatedModelBreakdown
             }
         }
@@ -480,13 +545,13 @@ public struct OverviewTabView: View {
             gcpSpend = pinned.gcpCost
         } else {
             let aggQuota = buckets.aggregatedQuotaCost
-            subSpend = (selectedTimeframe == .all && viewModel.stats.quotaTotalCost > aggQuota)
+            subSpend = (effectiveTimeframe == .all && viewModel.stats.quotaTotalCost > aggQuota)
                 ? viewModel.stats.quotaTotalCost
                 : aggQuota
             let aggGcp = buckets.aggregatedGcpCost
-            if selectedTimeframe == .all && viewModel.stats.gcpTotalCost > aggGcp {
+            if effectiveTimeframe == .all && viewModel.stats.gcpTotalCost > aggGcp {
                 gcpSpend = viewModel.stats.gcpTotalCost
-            } else if selectedTimeframe == .today && buckets.isEmpty {
+            } else if effectiveTimeframe == .today && buckets.isEmpty {
                 gcpSpend = viewModel.stats.gcpTodayCost
             } else {
                 gcpSpend = aggGcp
@@ -500,6 +565,9 @@ public struct OverviewTabView: View {
             activeTabId: activeId,
             selection: selection,
             accountFilter: accountFilter,
+            geminiResetStartDate: geminiResetStartDate,
+            availableTimeframes: availableTimeframes,
+            effectiveTimeframe: effectiveTimeframe,
             activeBuckets: buckets,
             pinnedBucket: pinned,
             hoveredBucket: hovered,
@@ -819,12 +887,15 @@ public struct OverviewTabView: View {
                 if let pinned = snapshot.pinnedBucket {
                     return "\(pinned.label) · Pinned day"
                 }
-                if selectedTimeframe == .today {
+                if snapshot.effectiveTimeframe == .today {
                     return summary.weeklyCost > 0.005
                         ? String(format: "Today · 7d $%.2f", summary.weeklyCost)
                         : "Today"
                 }
-                return "\(selectedTimeframe.rawValue) · \(snapshot.activeBuckets.count)d"
+                if snapshot.effectiveTimeframe == .sinceReset, let resetStart = snapshot.geminiResetStartDate {
+                    return "Since \(Self.shortDateFormatter.string(from: resetStart)) · \(snapshot.activeBuckets.count)d"
+                }
+                return "\(snapshot.effectiveTimeframe.rawValue) · \(snapshot.activeBuckets.count)d"
             }
 
             modelsPanel(title: "SPEND BY MODEL", snapshot: snapshot)
@@ -2036,12 +2107,12 @@ public struct OverviewTabView: View {
             if let pinned = snapshot.pinnedBucket {
                 return "\(pinned.label) · Pinned day"
             }
-            if selectedTimeframe == .today {
+            if snapshot.effectiveTimeframe == .today {
                 return viewModel.stats.gcpWeeklyCost > 0.005
                     ? String(format: "Today · 7d $%.2f", viewModel.stats.gcpWeeklyCost)
                     : "Today"
             }
-            return "\(selectedTimeframe.rawValue) · \(snapshot.activeBuckets.count)d"
+            return "\(snapshot.effectiveTimeframe.rawValue) · \(snapshot.activeBuckets.count)d"
         }
 
         modelsPanel(title: "GCP MODELS", snapshot: snapshot)
@@ -2170,8 +2241,15 @@ public struct OverviewTabView: View {
         VStack(spacing: 0) {
             // Compact Timeframe Switcher
             HStack(spacing: 2) {
-                ForEach(CostTimeframe.allCases) { tf in
-                    let isSelected = (selectedTimeframe == tf)
+                ForEach(snapshot.availableTimeframes) { tf in
+                    let isSelected = (snapshot.effectiveTimeframe == tf)
+                    let isHovered = (hoveredTimeframe == tf)
+                    let tooltip: String = {
+                        if tf == .sinceReset, let resetStart = snapshot.geminiResetStartDate {
+                            return "Since Gemini weekly reset (\(Self.museResetDateFormatter.string(from: resetStart)))"
+                        }
+                        return tf.rawValue
+                    }()
                     Button {
                         withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
                             selectedTimeframe = tf
@@ -2180,20 +2258,31 @@ public struct OverviewTabView: View {
                         }
                     } label: {
                         Text(tf.compactLabel)
-                            .font(.system(size: 10, weight: isSelected ? .semibold : .medium, design: .monospaced))
+                            .font(.system(size: 9.5, weight: isSelected ? .semibold : .medium, design: .monospaced))
                             .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
+                            .padding(.horizontal, 4)
+                            .frame(maxWidth: .infinity, minHeight: 22)
                             .background(
                                 RoundedRectangle(cornerRadius: 5)
-                                    .fill(isSelected ? theme.cardFillHovered : Color.clear)
+                                    .fill(isSelected ? theme.cardFillHovered : (isHovered ? theme.cardFillHovered.opacity(0.55) : Color.clear))
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 5)
                                     .stroke(isSelected ? theme.cardStroke : Color.clear, lineWidth: 0.5)
                             )
+                            .contentShape(RoundedRectangle(cornerRadius: 5))
                     }
                     .buttonStyle(.plain)
+                    .onHover { isOver in
+                        if isOver {
+                            hoveredTimeframe = tf
+                        } else if hoveredTimeframe == tf {
+                            hoveredTimeframe = nil
+                        }
+                    }
+                    .help(tooltip)
                 }
             }
             .padding(2)
@@ -2235,6 +2324,7 @@ public struct OverviewTabView: View {
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1.5)
                                 .background(Capsule().fill(accentColor.opacity(0.14)))
+                                .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
                         }
@@ -2256,7 +2346,7 @@ public struct OverviewTabView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
 
-            if selectedTimeframe != .today && !snapshot.activeBuckets.isEmpty {
+            if snapshot.effectiveTimeframe != .today && !snapshot.activeBuckets.isEmpty {
                 Rectangle().fill(theme.divider).frame(height: 1)
 
                 dailySpendBarGraph(snapshot: snapshot)
@@ -2284,7 +2374,7 @@ public struct OverviewTabView: View {
             if snapshot.modelRows.isEmpty {
                 Rectangle().fill(theme.divider).frame(height: 1)
                 HStack {
-                    let periodName = snapshot.pinnedBucket?.shortLabel.lowercased() ?? selectedTimeframe.rawValue.lowercased()
+                    let periodName = snapshot.pinnedBucket?.shortLabel.lowercased() ?? snapshot.effectiveTimeframe.rawValue.lowercased()
                     Text("No model queries recorded for \(periodName)")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(theme.textTertiary)
@@ -2425,12 +2515,13 @@ public struct OverviewTabView: View {
         let peakId = snapshot.peakBucket?.id
         let maxCost = snapshot.maxBucketCost
         let accountFilter = snapshot.accountFilter
+        let isWideBars = (snapshot.effectiveTimeframe == .week || snapshot.effectiveTimeframe == .sinceReset) && snapshot.activeBuckets.count <= 8
 
         return GeometryReader { geo in
             let canvasHeight = geo.size.height
-            let spacing: CGFloat = selectedTimeframe == .week ? 6.0 : 2.5
-            let maxBarWidth: CGFloat = selectedTimeframe == .week ? 34 : (selectedTimeframe == .month ? 12 : 8)
-            let cornerRadius: CGFloat = selectedTimeframe == .week ? 3 : 2
+            let spacing: CGFloat = isWideBars ? 6.0 : 2.5
+            let maxBarWidth: CGFloat = isWideBars ? 34 : (snapshot.effectiveTimeframe == .month ? 12 : 8)
+            let cornerRadius: CGFloat = isWideBars ? 3 : 2
 
             HStack(alignment: .bottom, spacing: spacing) {
                 ForEach(snapshot.activeBuckets) { bucket in
@@ -2514,7 +2605,7 @@ public struct OverviewTabView: View {
         let inspectedId = snapshot.inspectedBucket?.id
 
         return Group {
-            if selectedTimeframe == .week || buckets.count <= 7 {
+            if snapshot.effectiveTimeframe == .week || buckets.count <= 7 {
                 HStack(spacing: 6) {
                     ForEach(buckets) { bucket in
                         let isInspected = (inspectedId == bucket.id)
@@ -2554,13 +2645,14 @@ public struct OverviewTabView: View {
     private func timeframeSpend(for summary: SubscriptionAccountSummary, snapshot: RenderSnapshot) -> Double {
         let metrics = Self.accountSummaryMetrics(
             emailKey: summary.id,
-            timeframe: selectedTimeframe,
+            timeframe: snapshot.effectiveTimeframe,
             allBuckets: viewModel.stats.dailyUsage,
             pinnedBucket: snapshot.pinnedBucket,
             summaryTotalCost: summary.totalCost,
-            summaryTotalQueries: summary.totalQueries
+            summaryTotalQueries: summary.totalQueries,
+            sinceDate: snapshot.geminiResetStartDate
         )
-        if snapshot.pinnedBucket == nil && selectedTimeframe == .today && snapshot.activeBuckets.isEmpty {
+        if snapshot.pinnedBucket == nil && snapshot.effectiveTimeframe == .today && snapshot.activeBuckets.isEmpty {
             return max(metrics.cost, summary.todayCost)
         }
         return metrics.cost
