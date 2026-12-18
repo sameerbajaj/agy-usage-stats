@@ -301,7 +301,8 @@ struct CostTabView: View {
                                     let modelInfo = getModelCostInfo(for: query)
                                     let (inTokens, outTokens, cost) = modelInfo.estimateTokensAndCost(for: query)
                                     let calls = query.conversationMeta?.llmCalls ?? 1
-                                    let isGemini = modelInfo.name.lowercased().contains("gemini") || modelInfo.name.lowercased().contains("argon") || modelInfo.name.lowercased().contains("carbon")
+                                    let modelLower = modelInfo.name.lowercased()
+                                    let isGemini = modelLower.contains("gemini") || modelLower.contains("argon") || modelLower.contains("carbon") || modelLower.contains("neon") || modelLower.contains("helium") || modelLower.contains("hydrogen")
                                     let modelColor = isGemini ? theme.geminiAccent : theme.claudeAccent
                                     
                                     VStack(alignment: .leading, spacing: 6) {
@@ -985,7 +986,8 @@ struct CostTabView: View {
                 HStack(spacing: 4) {
                     ForEach(bucket.modelBreakdown.keys.sorted(), id: \.self) { mName in
                         if let mCost = bucket.modelBreakdown[mName], mCost > 0 {
-                            let isGemini = mName.lowercased().contains("gemini") || mName.lowercased().contains("argon") || mName.lowercased().contains("carbon")
+                            let mLower = mName.lowercased()
+                            let isGemini = mLower.contains("gemini") || mLower.contains("argon") || mLower.contains("carbon") || mLower.contains("neon") || mLower.contains("helium") || mLower.contains("hydrogen")
                             let mColor = isGemini ? theme.geminiAccent : theme.claudeAccent
                             let shortName = mName.replacingOccurrences(of: " (current)", with: "")
                                 .replacingOccurrences(of: " (Low)", with: "")
@@ -1349,7 +1351,8 @@ struct CostTabView: View {
                 } else {
                     VStack(spacing: 8) {
                         ForEach(analysis) { model in
-                            let isGemini = model.modelName.lowercased().contains("gemini") || model.modelName.lowercased().contains("argon") || model.modelName.lowercased().contains("carbon")
+                            let mLower = model.modelName.lowercased()
+                            let isGemini = mLower.contains("gemini") || mLower.contains("argon") || mLower.contains("carbon") || mLower.contains("neon") || mLower.contains("helium") || mLower.contains("hydrogen")
                             let modelColor = isGemini ? theme.geminiAccent : theme.claudeAccent
                             
                             VStack(alignment: .leading, spacing: 4) {

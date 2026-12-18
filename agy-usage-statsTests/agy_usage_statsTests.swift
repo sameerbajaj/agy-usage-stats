@@ -4177,6 +4177,259 @@ struct agy_usage_statsTests {
         #expect(reloaded.geminiWebCostLedger.todayCredits() == 0.0)
         #expect(reloaded.geminiWebCostLedger.totalTrackedCredits == 0.0)
     }
+
+    @Test func testGemini4HeliumCatalogPricingPlaceholdersAndRouting() {
+        let suiteName = "test-helium-\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        let tiers: [(String, ModelCostInfo.ModelTier)] = [
+            ("Gemini 4 Helium (Minimal)", .low),
+            ("Gemini 4 Helium (Low)", .low),
+            ("Gemini 4 Helium (Medium)", .medium),
+            ("Gemini 4 Helium (High)", .high),
+            ("Gemini 4 Helium (XHigh)", .high)
+        ]
+        for (name, expectedTier) in tiers {
+            let model = knownModels.first { $0.name == name }
+            #expect(model != nil, "Missing Helium model \(name)")
+            #expect(model?.inputPricePerMillion == 1.50)
+            #expect(model?.outputPricePerMillion == 7.50)
+            #expect(model?.cachedInputPricePerMillion == 0.075)
+            #expect(model?.tier == expectedTier)
+            #expect(canonicalModelDisplayName(from: name) == "Gemini 4 Helium")
+        }
+
+        // GCP Vertex AI 'us' 1.10x multiplier applies automatically
+        let heliumHigh = knownModels.first { $0.name == "Gemini 4 Helium (High)" }!
+        let gcpQuery = QueryEntry(
+            display: "helium test",
+            timestamp: Date(),
+            workspace: "/tmp",
+            conversationMeta: ConversationDbMeta(
+                llmCalls: 1,
+                totalOutputBytes: 0,
+                inputTokens: 1_000_000,
+                outputTokens: 1_000_000,
+                cachedInputTokens: 1_000_000
+            ),
+            modelName: "Gemini 4 Helium (High)",
+            isGcp: true
+        )
+        let (_, _, gcpCost) = heliumHigh.estimateTokensAndCost(for: gcpQuery)
+        #expect(abs(gcpCost - ((1.50 + 7.50 + 0.075) * 1.10)) < 0.0001)
+
+        // Placeholders verified from live GetUserStatus
+        #expect(AgyStatsService.cleanAndMapModelName("MODEL_PLACEHOLDER_M556") == "Gemini 4 Helium (High)")
+        #expect(AgyStatsService.cleanAndMapModelName("MODEL_PLACEHOLDER_M557") == "Gemini 4 Helium (Medium)")
+        #expect(AgyStatsService.cleanAndMapModelName("MODEL_PLACEHOLDER_M558") == "Gemini 4 Helium (Low)")
+        #expect(AgyStatsService.cleanAndMapModelName("MODEL_PLACEHOLDER_M559") == "Gemini 4 Helium (XHigh)")
+        #expect(AgyStatsService.cleanAndMapModelName("MODEL_PLACEHOLDER_M427") == "Gemini 4 Carbon (High)")
+        #expect(AgyStatsService.cleanAndMapModelName("MODEL_PLACEHOLDER_M438") == "Gemini 4 Carbon (Low)")
+        #expect(AgyStatsService.cleanAndMapModelName("MODEL_PLACEHOLDER_M667") == "Orchestrator (Carbon)")
+        // Existing test contract preserved
+        #expect(AgyStatsService.cleanAndMapModelName("MODEL_PLACEHOLDER_M437") == "Gemini 4 Carbon (High)")
+
+        // String pattern mappings
+        #expect(AgyStatsService.cleanAndMapModelName("gemini-4-helium") == "Gemini 4 Helium (High)")
+        #expect(AgyStatsService.cleanAndMapModelName("gemini-helium-xhigh") == "Gemini 4 Helium (XHigh)")
+        #expect(AgyStatsService.cleanAndMapModelName("gemini-helium-minimal") == "Gemini 4 Helium (Minimal)")
+        #expect(AgyStatsService.cleanAndMapModelName("helium-low") == "Gemini 4 Helium (Low)")
+        #expect(AgyStatsService.cleanAndMapModelName("helium-medium") == "Gemini 4 Helium (Medium)")
+        #expect(AgyStatsService.cleanAndMapModelName("helium") == "Gemini 4 Helium (High)")
+
+        // Pre-Sep 2026 date validity fallback
+        let aug = Date(timeIntervalSince1970: 1_785_542_400) // 2026-08-01 UTC
+        let sep = Date(timeIntervalSince1970: 1_788_307_200) // 2026-09-02 UTC
+        #expect(AgyStatsService.enforceDateModelValidity(modelName: "Gemini 4 Helium (High)", date: aug.addingTimeInterval(-86_400), aug2026: aug, sep2026: sep) == "Gemini 3.6 Flash (High)")
+        #expect(AgyStatsService.enforceDateModelValidity(modelName: "Gemini 4 Helium (High)", date: sep.addingTimeInterval(-86_400), aug2026: aug, sep2026: sep) == "Gemini 3.7 Flash (High)")
+        #expect(AgyStatsService.enforceDateModelValidity(modelName: "Gemini 4 Helium (High)", date: sep.addingTimeInterval(86_400), aug2026: aug, sep2026: sep) == "Gemini 4 Helium (High)")
+
+        // Quota summary, OverviewTabView helper & ViewModel routing
+        let heliumGroup = AgyQuotaGroup(
+            displayName: "Gemini Helium",
+            buckets: [AgyQuotaBucket(bucketId: "h_5h", displayName: "5-Hour", remainingFraction: 0.72)]
+        )
+        let quota = AgyQuotaInfo(email: "sam@gmail.com", plan: "Pro", groups: [heliumGroup])
+        #expect(quota.compactQuotaSummary == "Helium 72%")
+        #expect(OverviewTabView.isGeminiQuotaGroup("Gemini Helium") == true)
+
+        let vm = AgyStatsViewModel(userDefaults: isolatedDefaults)
+        var stats = AgyUsageStats.empty
+        stats.quotaInfo = quota
+        stats.recentQueries = [QueryEntry(display: "hi", timestamp: Date(), workspace: "/tmp", modelName: "Gemini 4 Helium (High)")]
+        vm.stats = stats
+        #expect(vm.getGroup(matchingModelName: "Gemini 4 Helium (High)")?.displayName == "Gemini Helium")
+        #expect(vm.activeModelDisplayName == "Gemini 4 Helium (High)")
+    }
+
+    @Test func testGeminiWebDailyTrendsResetHandlingPoolResizeAndExhaustion() throws {
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let day1 = Date(timeIntervalSince1970: 1_796_774_400) // 2026-12-09 00:00:00 UTC
+        let day1Noon = day1.addingTimeInterval(12 * 3600)
+        let day2 = day1.addingTimeInterval(86_400)
+        let wkReset1 = day1.addingTimeInterval(5 * 86_400)
+        let wkReset2 = wkReset1.addingTimeInterval(7 * 86_400)
+
+        // 1. Legacy JSON without new fields decodes seamlessly preserving history
+        let legacyJSON = """
+        {
+          "lastAccountKey": "sam@gmail.com",
+          "lastPoolKey": "weekly",
+          "lastRemainingCredits": 40000,
+          "lastUsedCredits": 8384,
+          "totalTrackedCredits": 3200,
+          "dailyCreditsByDayKey": {"2026-12-08": 1200, "2026-12-09": 2000},
+          "sampleCount": 12
+        }
+        """.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(GeminiWebCostLedger.self, from: legacyJSON)
+        #expect(decodedLegacy.dailyCreditsByDayKey["2026-12-08"] == 1200)
+        #expect(decodedLegacy.dailyCreditsByDayKey["2026-12-09"] == 2000)
+        #expect(decodedLegacy.lastKnownWeeklyLimit == nil)
+        #expect(decodedLegacy.sameDayFloorByDayKey.isEmpty)
+
+        // 2. Pool resize guard (48,384 -> 19,200 GXU) avoids phantom burn spike
+        var ledger = GeminiWebCostLedger.empty
+        let snapInitial = GeminiWebQuotaInfo(
+            accountEmail: "sam@gmail.com",
+            planName: "Gemini Pro",
+            fiveHour: GeminiWebWindowQuota(percentUsed: 25.0, resetsAt: day1Noon.addingTimeInterval(3 * 3600), remaining: 1800, limit: nil, windowDuration: 5 * 3600),
+            weekly: GeminiWebWindowQuota(percentUsed: 10.0, resetsAt: wkReset1, remaining: 43_546, limit: nil, windowDuration: 7 * 86_400),
+            lastUpdated: day1Noon
+        )
+        #expect(ledger.recordSnapshot(snapInitial, at: day1Noon, calendar: utcCal) == 0.0)
+        #expect(ledger.lastKnownFiveHourLimit == 2400.0)
+        #expect(ledger.lastKnownWeeklyLimit == 48_384.0)
+        // Same-day 5h floor persisted (600 GXU) even though delta was 0 on initial anchor
+        #expect(abs(ledger.effectiveTodayCredits(now: day1Noon, calendar: utcCal) - 600.0) < 0.001)
+        #expect(ledger.todayCredits(now: day1Noon, calendar: utcCal) == 0.0)
+
+        // Google resizes weekly pool from ~48,384 to ~19,200 while user actually used ~300 extra GXU (4,838 -> 5,138)
+        let snapResized = GeminiWebQuotaInfo(
+            accountEmail: "sam@gmail.com",
+            planName: "Gemini Pro",
+            fiveHour: GeminiWebWindowQuota(percentUsed: 100.0, resetsAt: day1Noon.addingTimeInterval(3 * 3600), remaining: 0, limit: nil, windowDuration: 5 * 3600),
+            weekly: GeminiWebWindowQuota(percentUsed: 26.7604, resetsAt: wkReset1, remaining: 14_062, limit: nil, windowDuration: 7 * 86_400),
+            lastUpdated: day1Noon.addingTimeInterval(600)
+        )
+        let resizeDelta = ledger.recordSnapshot(snapResized, at: day1Noon.addingTimeInterval(600), calendar: utcCal)
+        // Must NOT log a ~29,484 GXU phantom spike!
+        #expect(resizeDelta < 1000.0)
+        // 100% exhaustion on 5h window survives via lastKnownFiveHourLimit (2400 GXU)
+        #expect(snapResized.fiveHour?.usedCredits(fallbackLimit: ledger.lastKnownFiveHourLimit) == 2400.0)
+        #expect(abs(ledger.effectiveTodayCredits(now: day1Noon, calendar: utcCal) - 2400.0) < 0.001)
+
+        // 3. Mid-day 5h window reset preserves the 2,400 GXU same-day floor!
+        let snap5hReset = GeminiWebQuotaInfo(
+            accountEmail: "sam@gmail.com",
+            planName: "Gemini Pro",
+            fiveHour: GeminiWebWindowQuota(percentUsed: 5.0, resetsAt: day1Noon.addingTimeInterval(5 * 3600 + 600), remaining: 2280, limit: nil, windowDuration: 5 * 3600),
+            weekly: GeminiWebWindowQuota(percentUsed: 27.0, resetsAt: wkReset1, remaining: 14_016, limit: nil, windowDuration: 7 * 86_400),
+            lastUpdated: day1Noon.addingTimeInterval(900)
+        )
+        _ = ledger.recordSnapshot(snap5hReset, at: day1Noon.addingTimeInterval(900), calendar: utcCal)
+        #expect(ledger.effectiveTodayCredits(now: day1Noon, calendar: utcCal) >= 2400.0)
+
+        // 4. Mid-day weekly reset on day 2 accumulates post-reset burn cleanly on top of earlier burn
+        let d2Mid = day2.addingTimeInterval(6 * 3600)
+        let snapD2Pre = GeminiWebQuotaInfo(
+            accountEmail: "sam@gmail.com",
+            planName: "Gemini Pro",
+            weekly: GeminiWebWindowQuota(percentUsed: 30.0, resetsAt: wkReset1, remaining: 13_440, limit: nil, windowDuration: 7 * 86_400),
+            lastUpdated: d2Mid
+        )
+        let d2Delta1 = ledger.recordSnapshot(snapD2Pre, at: d2Mid, calendar: utcCal)
+        let snapD2Post = GeminiWebQuotaInfo(
+            accountEmail: "sam@gmail.com",
+            planName: "Gemini Pro",
+            weekly: GeminiWebWindowQuota(percentUsed: 10.0, resetsAt: wkReset2, remaining: 17_280, limit: nil, windowDuration: 7 * 86_400),
+            lastUpdated: d2Mid.addingTimeInterval(1800)
+        )
+        let d2Delta2 = ledger.recordSnapshot(snapD2Post, at: d2Mid.addingTimeInterval(1800), calendar: utcCal)
+        #expect(abs(d2Delta2 - 1920.0) < 1.0)
+        #expect(abs(ledger.todayCredits(now: d2Mid, calendar: utcCal) - (d2Delta1 + d2Delta2)) < 0.01)
+
+        // 5. dailyBuckets zero-fills and dynamically recomputes USD when rate changes
+        let buckets3d = ledger.dailyBuckets(days: 3, dollarsPer1000Gxu: 2.50, now: d2Mid, calendar: utcCal)
+        let buckets3dLow = ledger.dailyBuckets(days: 3, dollarsPer1000Gxu: 1.50, now: d2Mid, calendar: utcCal)
+        #expect(buckets3d.count == 3)
+        #expect(buckets3d[0].credits == 0.0) // 2026-12-08 zero-filled
+        #expect(buckets3d[1].credits >= 2400.0) // 2026-12-09 preserved floor
+        #expect(abs(buckets3d[2].estimatedCost - (buckets3d[2].credits / 1000.0 * 2.50)) < 0.001)
+        #expect(abs(buckets3dLow[2].estimatedCost - (buckets3dLow[2].credits / 1000.0 * 1.50)) < 0.001)
+
+        let buckets7d = ledger.dailyBuckets(days: 7, dollarsPer1000Gxu: 2.50, now: d2Mid, calendar: utcCal)
+        #expect(buckets7d.count == 7)
+        let buckets30d = ledger.dailyBuckets(days: 30, dollarsPer1000Gxu: 2.50, now: d2Mid, calendar: utcCal)
+        #expect(buckets30d.count == 30)
+        let bucketsSince = ledger.dailyBuckets(days: nil, sinceDate: day1, dollarsPer1000Gxu: 2.50, now: d2Mid, calendar: utcCal)
+        #expect(bucketsSince.count == 2)
+        let bucketsAll = ledger.dailyBuckets(days: nil, sinceDate: nil, dollarsPer1000Gxu: 2.50, now: d2Mid, calendar: utcCal)
+        #expect(bucketsAll.count == 7)
+    }
+
+    @Test func testViewModelSummaryCacheInvalidation() {
+        let suiteName = "test-vm-cache-\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        let vm = AgyStatsViewModel(userDefaults: isolatedDefaults)
+        vm.activeConsumerEmail = "primary@acme.io"
+        var stats = AgyUsageStats.empty
+        stats.discoveredConsumerEmails = ["primary@acme.io", "secondary@acme.io"]
+        stats.accountCostTotals = ["primary@acme.io": 5.0, "secondary@acme.io": 3.0]
+        stats.accountTodayTotals = ["primary@acme.io": 2.0, "secondary@acme.io": 1.0]
+        stats.gcpTotalCost = 10.0
+        stats.gcpSpendEntries = [GcpSpendEntry(timestamp: Date().timeIntervalSince1970 - 60, cost: 10.0)]
+        vm.stats = stats
+
+        #expect(vm.subscriptionAccountSummaries.count == 2)
+        vm.setAccountHidden(true, for: "secondary@acme.io")
+        #expect(vm.subscriptionAccountSummaries.count == 1)
+        #expect(vm.allKnownSubscriptionAccountSummaries.count == 2)
+        #expect(!vm.primaryAccountTabs.contains(where: { $0.id == "sub:secondary@acme.io" }))
+
+        vm.setAccountHidden(false, for: "secondary@acme.io")
+        #expect(vm.subscriptionAccountSummaries.count == 2)
+        #expect(vm.primaryAccountTabs.contains(where: { $0.id == "sub:secondary@acme.io" }))
+
+        // GCP credit pool cache invalidation
+        vm.gcpCreditPool = 100.0
+        #expect(vm.gcpCostSinceBaseline == 0.0)
+        vm.stats.gcpSpendEntries.append(GcpSpendEntry(timestamp: Date().timeIntervalSince1970 + 10, cost: 4.50))
+        #expect(abs(vm.gcpCostSinceBaseline - 4.50) < 0.0001)
+
+        // Per-account credit pool cache invalidation
+        vm.setAccountCreditPool(50.0, for: "primary@acme.io")
+        #expect(vm.accountCostSinceBaseline(for: "primary@acme.io") == 0.0)
+        vm.stats.consumerSpendEntries.append(AccountSpendEntry(email: "primary@acme.io", timestamp: Date().timeIntervalSince1970 + 10, cost: 2.25))
+        #expect(abs(vm.accountCostSinceBaseline(for: "primary@acme.io") - 2.25) < 0.0001)
+    }
+
+    @Test func testFastRFC3339ParserParity() {
+        let isoStd = ISO8601DateFormatter()
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+        let samples = [
+            "2026-12-18T19:30:00Z",
+            "2026-12-18T19:30:00.123Z",
+            "2026-12-18T19:30:00.123456Z",
+            "2026-12-18T14:00:00+05:30",
+            "2026-12-18T11:30:00-08:00"
+        ]
+        for s in samples {
+            let expected = isoFrac.date(from: s) ?? isoStd.date(from: s)
+            let actual = AgyQuotaInfo.parseResetTime(s)
+            #expect(expected != nil && actual != nil, "Failed to parse \(s)")
+            #expect(abs(actual!.timeIntervalSince1970 - expected!.timeIntervalSince1970) < 0.001)
+        }
+        // Epoch seconds & milliseconds
+        #expect(AgyQuotaInfo.parseResetTime("1797622200")?.timeIntervalSince1970 == 1_797_622_200.0)
+        #expect(AgyQuotaInfo.parseResetTime("1797622200000")?.timeIntervalSince1970 == 1_797_622_200.0)
+    }
 }
 
 

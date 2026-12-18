@@ -46,6 +46,7 @@ public final class AgyFileWatcher {
     private var cliDirFd: Int32 = -1
     private var watchedCliLogTargetPath: String?
     private var lastSignature: FileWatcherSignature?
+    private var checkDebounceWorkItem: DispatchWorkItem?
     private var debounceWorkItem: DispatchWorkItem?
 
     private var expandedCliDir: String {
@@ -98,7 +99,7 @@ public final class AgyFileWatcher {
                 self.historyFd = hFd
                 let hSource = DispatchSource.makeFileSystemObjectSource(fileDescriptor: hFd, eventMask: [.write, .extend, .attrib], queue: self.queue)
                 hSource.setEventHandler { [weak self] in
-                    self?.checkFile()
+                    self?.scheduleCheckFile()
                 }
                 hSource.setCancelHandler {
                     close(hFd)
@@ -114,7 +115,7 @@ public final class AgyFileWatcher {
                 self.gcpHistoryFd = gFd
                 let gSource = DispatchSource.makeFileSystemObjectSource(fileDescriptor: gFd, eventMask: [.write, .extend, .attrib], queue: self.queue)
                 gSource.setEventHandler { [weak self] in
-                    self?.checkFile()
+                    self?.scheduleCheckFile()
                 }
                 gSource.setCancelHandler {
                     close(gFd)
@@ -130,7 +131,7 @@ public final class AgyFileWatcher {
                 self.convDirFd = dFd
                 let dSource = DispatchSource.makeFileSystemObjectSource(fileDescriptor: dFd, eventMask: [.write, .extend, .attrib, .link], queue: self.queue)
                 dSource.setEventHandler { [weak self] in
-                    self?.checkFile()
+                    self?.scheduleCheckFile()
                 }
                 dSource.setCancelHandler {
                     close(dFd)
@@ -146,7 +147,7 @@ public final class AgyFileWatcher {
                 self.gcpConvDirFd = gdFd
                 let gdSource = DispatchSource.makeFileSystemObjectSource(fileDescriptor: gdFd, eventMask: [.write, .extend, .attrib, .link], queue: self.queue)
                 gdSource.setEventHandler { [weak self] in
-                    self?.checkFile()
+                    self?.scheduleCheckFile()
                 }
                 gdSource.setCancelHandler {
                     close(gdFd)
@@ -162,7 +163,7 @@ public final class AgyFileWatcher {
                 self.logDirFd = lFd
                 let lSource = DispatchSource.makeFileSystemObjectSource(fileDescriptor: lFd, eventMask: [.write, .extend, .attrib, .link], queue: self.queue)
                 lSource.setEventHandler { [weak self] in
-                    self?.checkFile()
+                    self?.scheduleCheckFile()
                 }
                 lSource.setCancelHandler {
                     close(lFd)
@@ -178,7 +179,7 @@ public final class AgyFileWatcher {
                 self.cliDirFd = cFd
                 let cSource = DispatchSource.makeFileSystemObjectSource(fileDescriptor: cFd, eventMask: [.write, .extend, .attrib, .link], queue: self.queue)
                 cSource.setEventHandler { [weak self] in
-                    self?.checkFile()
+                    self?.scheduleCheckFile()
                 }
                 cSource.setCancelHandler {
                     close(cFd)
@@ -228,6 +229,8 @@ public final class AgyFileWatcher {
             self?.cliLogFd = -1
             self?.cliDirFd = -1
             self?.watchedCliLogTargetPath = nil
+            self?.checkDebounceWorkItem?.cancel()
+            self?.checkDebounceWorkItem = nil
             self?.debounceWorkItem?.cancel()
             self?.debounceWorkItem = nil
         }
@@ -249,7 +252,7 @@ public final class AgyFileWatcher {
             watchedCliLogTargetPath = resolved
             let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .extend, .attrib], queue: queue)
             source.setEventHandler { [weak self] in
-                self?.checkFile()
+                self?.scheduleCheckFile()
             }
             source.setCancelHandler {
                 close(fd)
@@ -259,6 +262,15 @@ public final class AgyFileWatcher {
         }
     }
     
+    private func scheduleCheckFile() {
+        checkDebounceWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.checkFile()
+        }
+        checkDebounceWorkItem = workItem
+        queue.asyncAfter(deadline: .now() + 0.25, execute: workItem)
+    }
+
     private func checkFile() {
         rebindCliLogSourceIfNeeded()
         let current = currentSignature()

@@ -274,12 +274,14 @@ public final class AgyStatsViewModel {
     public var selectedModelForIcon: IconModelSelection {
         didSet {
             userDefaults.set(selectedModelForIcon.rawValue, forKey: "agy_selectedModelForIcon")
+            invalidateActiveModelCaches()
         }
     }
 
     public var iconQuotaLimitTarget: IconQuotaLimitTarget {
         didSet {
             userDefaults.set(iconQuotaLimitTarget.rawValue, forKey: "agy_iconQuotaLimitTarget")
+            invalidateActiveModelCaches()
         }
     }
 
@@ -322,18 +324,21 @@ public final class AgyStatsViewModel {
     public var showAllAccountTab: Bool {
         didSet {
             userDefaults.set(showAllAccountTab, forKey: "agy_showAllAccountTab")
+            _cachedPrimaryAccountTabs = nil
         }
     }
 
     public var showGcpTab: Bool {
         didSet {
             userDefaults.set(showGcpTab, forKey: "agy_showGcpTab")
+            _cachedPrimaryAccountTabs = nil
         }
     }
 
     public var showMuseTracking: Bool {
         didSet {
             userDefaults.set(showMuseTracking, forKey: "agy_showMuseTracking")
+            _cachedPrimaryAccountTabs = nil
             if showMuseTracking && !Self.isRunningTests {
                 Task { await refreshMuseQuota(forceRefresh: false) }
             }
@@ -349,6 +354,7 @@ public final class AgyStatsViewModel {
     public var showGeminiWebTracking: Bool {
         didSet {
             userDefaults.set(showGeminiWebTracking, forKey: "agy_showGeminiWebTracking")
+            _cachedPrimaryAccountTabs = nil
             if showGeminiWebTracking && !Self.isRunningTests {
                 Task { await refreshGeminiWebQuota(forceRefresh: false) }
             }
@@ -484,10 +490,10 @@ public final class AgyStatsViewModel {
     }
 
     public var geminiWebTodayCredits: Double {
-        let tracked = geminiWebCostLedger.todayCredits()
+        let tracked = geminiWebCostLedger.effectiveTodayCredits()
         if let fiveHour = geminiWebQuota?.normalizedForCurrentTime().fiveHour,
            fiveHour.startedToday(),
-           let fiveHourUsed = fiveHour.usedCredits {
+           let fiveHourUsed = fiveHour.usedCredits(fallbackLimit: geminiWebCostLedger.lastKnownFiveHourLimit) {
             return max(tracked, fiveHourUsed)
         }
         return tracked
@@ -498,7 +504,7 @@ public final class AgyStatsViewModel {
     }
 
     public var geminiWebLast7DaysCredits: Double {
-        geminiWebCostLedger.last7DaysCredits()
+        geminiWebCostLedger.effectiveCredits(forLastDays: 7)
     }
 
     public var geminiWebLast7DaysEstimatedCost: Double {
@@ -506,7 +512,7 @@ public final class AgyStatsViewModel {
     }
 
     public var geminiWebFiveHourUsedCredits: Double? {
-        geminiWebQuota?.normalizedForCurrentTime().fiveHour?.usedCredits
+        geminiWebQuota?.normalizedForCurrentTime().fiveHour?.usedCredits(fallbackLimit: geminiWebCostLedger.lastKnownFiveHourLimit)
     }
 
     public var geminiWebFiveHourEstimatedCost: Double? {
@@ -516,13 +522,13 @@ public final class AgyStatsViewModel {
     }
 
     public var geminiWebFiveHourTotalEstimatedValue: Double? {
-        geminiWebQuota?.normalizedForCurrentTime().fiveHour?.effectiveLimit.map {
+        geminiWebQuota?.normalizedForCurrentTime().fiveHour?.effectiveLimit(fallbackLimit: geminiWebCostLedger.lastKnownFiveHourLimit).map {
             GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: geminiWebEffectiveDollarsPer1000Gxu)
         }
     }
 
     public var geminiWebWeeklyUsedCredits: Double? {
-        geminiWebQuota?.normalizedForCurrentTime().weekly?.usedCredits
+        geminiWebQuota?.normalizedForCurrentTime().weekly?.usedCredits(fallbackLimit: geminiWebCostLedger.lastKnownWeeklyLimit)
     }
 
     public var geminiWebWeeklyEstimatedCost: Double? {
@@ -532,9 +538,43 @@ public final class AgyStatsViewModel {
     }
 
     public var geminiWebWeeklyTotalEstimatedValue: Double? {
-        geminiWebQuota?.normalizedForCurrentTime().weekly?.effectiveLimit.map {
+        geminiWebQuota?.normalizedForCurrentTime().weekly?.effectiveLimit(fallbackLimit: geminiWebCostLedger.lastKnownWeeklyLimit).map {
             GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: geminiWebEffectiveDollarsPer1000Gxu)
         }
+    }
+
+    public func geminiWebWeeklyResetStartDate(now: Date = Date()) -> Date? {
+        guard let weekly = geminiWebQuota?.normalizedForCurrentTime(now: now).weekly,
+              let resetsAt = weekly.resetsAt,
+              resetsAt > now,
+              weekly.windowDuration > 0 else {
+            return nil
+        }
+        let start = resetsAt.addingTimeInterval(-weekly.windowDuration)
+        return start <= now ? start : nil
+    }
+
+    public func geminiWebDailyBuckets(
+        days: Int?,
+        sinceDate: Date? = nil,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [GeminiWebDailyBucket] {
+        var ledger = geminiWebCostLedger
+        let todayKey = GeminiWebCostLedger.dayKey(for: now, calendar: calendar)
+        if let fiveHour = geminiWebQuota?.normalizedForCurrentTime(now: now).fiveHour,
+           fiveHour.startedToday(now: now, calendar: calendar),
+           let fhUsed = fiveHour.usedCredits(fallbackLimit: ledger.lastKnownFiveHourLimit),
+           fhUsed > (ledger.sameDayFloorByDayKey[todayKey] ?? 0.0) {
+            ledger.sameDayFloorByDayKey[todayKey] = fhUsed
+        }
+        return ledger.dailyBuckets(
+            days: days,
+            sinceDate: sinceDate,
+            dollarsPer1000Gxu: geminiWebEffectiveDollarsPer1000Gxu,
+            now: now,
+            calendar: calendar
+        )
     }
 
     @discardableResult
@@ -553,7 +593,7 @@ public final class AgyStatsViewModel {
     public func resetGeminiWebCostLedger() {
         var fresh = GeminiWebCostLedger.empty
         if let current = geminiWebQuota {
-            _ = fresh.recordSnapshot(current, at: current.lastUpdated)
+            _ = fresh.recordSnapshot(current, at: current.lastUpdated, recordSameDayFloor: false)
         }
         geminiWebCostLedger = fresh
         GeminiWebQuotaService.saveCostLedger(fresh, userDefaults: userDefaults)
@@ -579,6 +619,8 @@ public final class AgyStatsViewModel {
     public var gcpCreditPool: Double {
         didSet {
             userDefaults.set(gcpCreditPool, forKey: "agy_gcpCreditPool")
+            _cachedGcpCostSinceBaseline = nil
+            _cachedPrimaryAccountTabs = nil
             guard abs(gcpCreditPool - oldValue) > 0.001 else { return }
             resetGcpCreditBaseline()
         }
@@ -587,12 +629,14 @@ public final class AgyStatsViewModel {
     public var gcpCreditBaselineCost: Double {
         didSet {
             userDefaults.set(gcpCreditBaselineCost, forKey: "agy_gcpCreditBaselineCost")
+            _cachedGcpCostSinceBaseline = nil
         }
     }
     
     public var gcpCreditBaselineTimestamp: Double {
         didSet {
             userDefaults.set(gcpCreditBaselineTimestamp, forKey: "agy_gcpCreditBaselineTimestamp")
+            _cachedGcpCostSinceBaseline = nil
         }
     }
     
@@ -649,12 +693,21 @@ public final class AgyStatsViewModel {
     // GCP Credit remaining & consumed calculations based on timestamp-anchored baseline snapshot
     public var gcpCostSinceBaseline: Double {
         guard gcpCreditPool > 0.0 else { return 0.0 }
-        if !stats.gcpSpendEntries.isEmpty && gcpCreditBaselineTimestamp > 0.0 {
-            return stats.gcpSpendEntries
-                .filter { $0.timestamp > gcpCreditBaselineTimestamp }
-                .reduce(0.0) { $0 + $1.cost }
+        if let cached = _cachedGcpCostSinceBaseline {
+            return cached
         }
-        return max(0.0, stats.gcpTotalCost - gcpCreditBaselineCost)
+        let value: Double
+        if !stats.gcpSpendEntries.isEmpty && gcpCreditBaselineTimestamp > 0.0 {
+            var sum = 0.0
+            for entry in stats.gcpSpendEntries where entry.timestamp > gcpCreditBaselineTimestamp {
+                sum += entry.cost
+            }
+            value = sum
+        } else {
+            value = max(0.0, stats.gcpTotalCost - gcpCreditBaselineCost)
+        }
+        _cachedGcpCostSinceBaseline = value
+        return value
     }
     
     public var gcpCreditRemaining: Double {
@@ -668,14 +721,54 @@ public final class AgyStatsViewModel {
     }
 
     // Per-account optional credit pool tracking
-    private var accountCreditPools: [String: Double] = [:]
-    private var accountCreditBaselineTimestamps: [String: Double] = [:]
+    private var accountCreditPools: [String: Double] = [:] {
+        didSet { invalidateSummaryCaches() }
+    }
+    private var accountCreditBaselineTimestamps: [String: Double] = [:] {
+        didSet { invalidateSummaryCaches() }
+    }
 
     // Dismissed/hidden consumer accounts:
     // - dismissedConsumerEmails: legacy auto-dismissed unused accounts (auto-restored if active or accruing new today spend > $0.005)
     // - hiddenConsumerEmails: explicitly hidden accounts from Settings / top bar (stays hidden even with historical/today spend; only auto-restores if user logs back into it)
-    public var dismissedConsumerEmails: Set<String> = []
-    public var hiddenConsumerEmails: Set<String> = []
+    public var dismissedConsumerEmails: Set<String> = [] {
+        didSet { invalidateSummaryCaches() }
+    }
+    public var hiddenConsumerEmails: Set<String> = [] {
+        didSet { invalidateSummaryCaches() }
+    }
+
+    // Memoization caches (invalidated on any source mutation; prevents repeated O(40k) scans per SwiftUI render)
+    @ObservationIgnored private var _cachedSummariesQuotaVersion: UInt64 = 0
+    @ObservationIgnored private var _cachedSummariesVisible: [SubscriptionAccountSummary]? = nil
+    @ObservationIgnored private var _cachedSummariesAll: [SubscriptionAccountSummary]? = nil
+    @ObservationIgnored private var _cachedPartitionedTabs: (primary: [AccountTabItem], overflow: [SubscriptionAccountSummary])? = nil
+    @ObservationIgnored private var _cachedPrimaryAccountTabs: [AccountTabItem]? = nil
+    @ObservationIgnored private var _cachedGcpCostSinceBaseline: Double? = nil
+    @ObservationIgnored private var _cachedAccountCostSinceBaseline: [String: Double]? = nil
+    @ObservationIgnored private var _cachedActiveGroup: (timestamp: Date, group: AgyQuotaGroup?)? = nil
+    @ObservationIgnored private var _cachedActiveModelDisplayName: (timestamp: Date, name: String)? = nil
+
+    private func invalidateSummaryCaches() {
+        _cachedSummariesVisible = nil
+        _cachedSummariesAll = nil
+        _cachedPartitionedTabs = nil
+        _cachedPrimaryAccountTabs = nil
+        _cachedAccountCostSinceBaseline = nil
+    }
+
+    private func syncPersistedQuotaCacheVersion() {
+        let v = AgyQuotaService.persistedQuotaVersion
+        if v != _cachedSummariesQuotaVersion {
+            invalidateSummaryCaches()
+            _cachedSummariesQuotaVersion = v
+        }
+    }
+
+    private func invalidateActiveModelCaches() {
+        _cachedActiveGroup = nil
+        _cachedActiveModelDisplayName = nil
+    }
 
     public func dismissAccount(_ email: String) {
         let key = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -782,15 +875,35 @@ public final class AgyStatsViewModel {
         userDefaults.set(accountCreditBaselineTimestamps, forKey: "agy_accountCreditBaselineTimestamps")
     }
 
+    private func computeAllAccountCostsSinceBaseline() -> [String: Double] {
+        if let cached = _cachedAccountCostSinceBaseline {
+            return cached
+        }
+        var activePools: [String: Double] = [:]
+        for (email, pool) in accountCreditPools where pool > 0.0 {
+            activePools[email] = accountCreditBaselineTimestamps[email] ?? 0.0
+        }
+        guard !activePools.isEmpty else {
+            _cachedAccountCostSinceBaseline = [:]
+            return [:]
+        }
+        var totals: [String: Double] = [:]
+        totals.reserveCapacity(activePools.count)
+        for entry in stats.consumerSpendEntries {
+            let key = entry.email.lowercased()
+            if let baselineTs = activePools[key], entry.timestamp > baselineTs {
+                totals[key, default: 0.0] += entry.cost
+            }
+        }
+        _cachedAccountCostSinceBaseline = totals
+        return totals
+    }
+
     public func accountCostSinceBaseline(for email: String) -> Double {
         let key = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !key.isEmpty else { return 0.0 }
-        let pool = accountCreditPools[key] ?? 0.0
-        guard pool > 0.0 else { return 0.0 }
-        let baselineTs = accountCreditBaselineTimestamps[key] ?? 0.0
-        return stats.consumerSpendEntries
-            .filter { $0.email.lowercased() == key && $0.timestamp > baselineTs }
-            .reduce(0.0) { $0 + $1.cost }
+        guard (accountCreditPools[key] ?? 0.0) > 0.0 else { return 0.0 }
+        return computeAllAccountCostsSinceBaseline()[key] ?? 0.0
     }
 
     private func buildSubscriptionAccountSummaries(includeHidden: Bool) -> [SubscriptionAccountSummary] {
@@ -919,11 +1032,23 @@ public final class AgyStatsViewModel {
     }
 
     public var subscriptionAccountSummaries: [SubscriptionAccountSummary] {
-        buildSubscriptionAccountSummaries(includeHidden: false)
+        syncPersistedQuotaCacheVersion()
+        if let cached = _cachedSummariesVisible {
+            return cached
+        }
+        let built = buildSubscriptionAccountSummaries(includeHidden: false)
+        _cachedSummariesVisible = built
+        return built
     }
 
     public var allKnownSubscriptionAccountSummaries: [SubscriptionAccountSummary] {
-        buildSubscriptionAccountSummaries(includeHidden: true)
+        syncPersistedQuotaCacheVersion()
+        if let cached = _cachedSummariesAll {
+            return cached
+        }
+        let built = buildSubscriptionAccountSummaries(includeHidden: true)
+        _cachedSummariesAll = built
+        return built
     }
 
     // MARK: - Option B Smart Account Tab Descriptors
@@ -986,6 +1111,10 @@ public final class AgyStatsViewModel {
     }
 
     private var partitionedSubscriptionTabs: (primary: [AccountTabItem], overflow: [SubscriptionAccountSummary]) {
+        syncPersistedQuotaCacheVersion()
+        if let cached = _cachedPartitionedTabs {
+            return cached
+        }
         let summaries = subscriptionAccountSummaries
         let primarySummaries = Array(summaries.filter { Self.isPrimaryEligible($0) }.prefix(3))
         let primaryIds = Set(primarySummaries.map(\.id))
@@ -1015,10 +1144,16 @@ public final class AgyStatsViewModel {
             )
         }
 
-        return (primaryItems, overflow)
+        let result = (primaryItems, overflow)
+        _cachedPartitionedTabs = result
+        return result
     }
 
     public var primaryAccountTabs: [AccountTabItem] {
+        syncPersistedQuotaCacheVersion()
+        if let cached = _cachedPrimaryAccountTabs {
+            return cached
+        }
         var tabs = partitionedSubscriptionTabs.primary
         if showMuseTracking {
             tabs.append(.muse)
@@ -1032,6 +1167,7 @@ public final class AgyStatsViewModel {
         if showAllAccountTab || tabs.isEmpty {
             tabs.append(.all)
         }
+        _cachedPrimaryAccountTabs = tabs
         return tabs
     }
 
@@ -1042,12 +1178,20 @@ public final class AgyStatsViewModel {
     // UI States
     public var stats: AgyUsageStats = .empty {
         didSet {
+            _cachedGcpCostSinceBaseline = nil
+            invalidateSummaryCaches()
+            invalidateActiveModelCaches()
             reconcileDismissedConsumerEmails()
         }
     }
-    public var settings: AgySettings = .default
+    public var settings: AgySettings = .default {
+        didSet {
+            invalidateActiveModelCaches()
+        }
+    }
     public var activeConsumerEmail: String? = nil {
         didSet {
+            invalidateSummaryCaches()
             reconcileDismissedConsumerEmails()
         }
     }
@@ -1389,6 +1533,13 @@ public final class AgyStatsViewModel {
             }
         }
 
+        // Keyword checks for Helium (prefer a dedicated model quota when available).
+        if rawName.contains("helium") {
+            if let heliumGroup = quota.groups.first(where: { $0.displayName.lowercased().contains("helium") }) {
+                return heliumGroup
+            }
+        }
+
         // Keyword checks for Hydrogen (prefer a dedicated model quota when available).
         if rawName.contains("hydrogen") {
             if let hydrogenGroup = quota.groups.first(where: { $0.displayName.lowercased().contains("hydrogen") }) {
@@ -1410,11 +1561,11 @@ public final class AgyStatsViewModel {
             }
         }
         
-        // Keyword checks for Gemini / Neon / Hydrogen / Carbon / Argon fallback
-        if rawName.contains("gemini") || rawName.contains("neon") || rawName.contains("hydrogen") || rawName.contains("carbon") || rawName.contains("argon") {
+        // Keyword checks for Gemini / Neon / Helium / Hydrogen / Carbon / Argon fallback
+        if rawName.contains("gemini") || rawName.contains("neon") || rawName.contains("helium") || rawName.contains("hydrogen") || rawName.contains("carbon") || rawName.contains("argon") {
             for group in quota.groups {
                 let name = group.displayName.lowercased()
-                if name.contains("gemini") || name.contains("neon") || name.contains("hydrogen") || name.contains("carbon") || name.contains("argon") {
+                if name.contains("gemini") || name.contains("neon") || name.contains("helium") || name.contains("hydrogen") || name.contains("carbon") || name.contains("argon") {
                     return group
                 }
             }
@@ -1445,6 +1596,17 @@ public final class AgyStatsViewModel {
     public func getActiveGroup() -> AgyQuotaGroup? {
         guard let quota = stats.quotaInfo, !quota.groups.isEmpty else { return nil }
 
+        let now = Date()
+        if let cached = _cachedActiveGroup, now.timeIntervalSince(cached.timestamp) < 5.0 {
+            return cached.group
+        }
+
+        let resolved = computeActiveGroup(quota: quota, now: now)
+        _cachedActiveGroup = (timestamp: now, group: resolved)
+        return resolved
+    }
+
+    private func computeActiveGroup(quota: AgyQuotaInfo, now: Date) -> AgyQuotaGroup? {
         if selectedModelForIcon == .mostDepleted {
             return getMostDepletedGroup()
         }
@@ -1452,7 +1614,7 @@ public final class AgyStatsViewModel {
         // 1. Inspect recent query activity across all active terminals and sessions.
         // Queries are sorted newest-first; scan lazily without allocating a full filtered copy of thousands of entries.
         // Consumer box queries ONLY (!q.isGcp): GCP credit queries must never hijack subscription model/quota!
-        let recentCutoff = Date().addingTimeInterval(-2 * 3600)
+        let recentCutoff = now.addingTimeInterval(-2 * 3600)
         var activeQueries: [QueryEntry] = []
         var fallbackQueries: [QueryEntry] = []
         fallbackQueries.reserveCapacity(15)
@@ -1500,6 +1662,16 @@ public final class AgyStatsViewModel {
     }
 
     public var activeModelDisplayName: String {
+        let now = Date()
+        if let cached = _cachedActiveModelDisplayName, now.timeIntervalSince(cached.timestamp) < 5.0 {
+            return cached.name
+        }
+        let computed = computeActiveModelDisplayName()
+        _cachedActiveModelDisplayName = (timestamp: now, name: computed)
+        return computed
+    }
+
+    private func computeActiveModelDisplayName() -> String {
         let firstConsumerQuery = stats.recentQueries.first(where: { !$0.isGcp })
         if firstConsumerQuery == nil, let firstQ = stats.recentQueries.first, firstQ.isGcp, let specificName = firstQ.modelName {
             return "\(specificName) (GCP)"
@@ -1510,12 +1682,12 @@ public final class AgyStatsViewModel {
         }
 
         let groupName = group.displayName.lowercased()
-        let isGeminiFamilyGroup = groupName.contains("gemini") || groupName.contains("neon") || groupName.contains("hydrogen") || groupName.contains("carbon") || groupName.contains("argon")
+        let isGeminiFamilyGroup = groupName.contains("gemini") || groupName.contains("neon") || groupName.contains("helium") || groupName.contains("hydrogen") || groupName.contains("carbon") || groupName.contains("argon")
         let isClaudeFamilyGroup = groupName.contains("claude") || groupName.contains("gpt") || groupName.contains("openai") || groupName.contains("anthropic") || groupName.contains("sonnet") || groupName.contains("opus")
 
         let matchingQuery = stats.recentQueries.first { q in
             guard !q.isGcp, let m = q.modelName?.lowercased() else { return false }
-            return ((m.contains("gemini") || m.contains("neon") || m.contains("hydrogen") || m.contains("carbon") || m.contains("argon")) && isGeminiFamilyGroup) ||
+            return ((m.contains("gemini") || m.contains("neon") || m.contains("helium") || m.contains("hydrogen") || m.contains("carbon") || m.contains("argon")) && isGeminiFamilyGroup) ||
                    ((m.contains("claude") || m.contains("sonnet") || m.contains("opus") || m.contains("gpt")) && isClaudeFamilyGroup)
         }
         if let specificName = matchingQuery?.modelName {
@@ -1533,7 +1705,7 @@ public final class AgyStatsViewModel {
         guard let quota = stats.quotaInfo else { return nil }
         if let flashGroup = quota.groups.first(where: {
             let name = $0.displayName.lowercased()
-            return (name.contains("gemini") || name.contains("flash")) && !name.contains("neon") && !name.contains("hydrogen") && !name.contains("argon") && !name.contains("carbon")
+            return (name.contains("gemini") || name.contains("flash")) && !name.contains("neon") && !name.contains("helium") && !name.contains("hydrogen") && !name.contains("argon") && !name.contains("carbon")
         }) {
             return flashGroup
         }

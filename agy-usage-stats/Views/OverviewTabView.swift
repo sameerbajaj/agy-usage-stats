@@ -32,6 +32,38 @@ public struct OverviewTabView: View {
         }
     }
 
+    public enum GeminiWebTimeframe: String, CaseIterable, Identifiable {
+        case today = "Today"
+        case threeDays = "Last 3 Days"
+        case sinceReset = "Since Reset"
+        case week = "Last 7 Days"
+        case month = "Last 30 Days"
+        case all = "All Costs"
+
+        public var id: String { rawValue }
+
+        var compactLabel: String {
+            switch self {
+            case .today: return "Today"
+            case .threeDays: return "3d"
+            case .sinceReset: return "Since Reset"
+            case .week: return "7d"
+            case .month: return "30d"
+            case .all: return "All"
+            }
+        }
+
+        var dayCount: Int? {
+            switch self {
+            case .today: return 1
+            case .threeDays: return 3
+            case .week: return 7
+            case .month: return 30
+            case .sinceReset, .all: return nil
+            }
+        }
+    }
+
     private enum ResolvedTabSelection {
         case subscription(SubscriptionAccountSummary)
         case muse
@@ -42,9 +74,9 @@ public struct OverviewTabView: View {
 
     @State private var selectedTimeframe: CostTimeframe = .today
     @AppStorage("agy_selectedAccountTabId") private var selectedAccountTabId: String = "auto"
+    @AppStorage("agy_geminiWebTimeframe") private var selectedGeminiWebTimeframeRaw: String = GeminiWebTimeframe.week.rawValue
     @State private var selectedBucketId: String? = nil
-    @State private var hoveredBucketId: String? = nil
-    @State private var hoveredTimeframe: CostTimeframe? = nil
+    @State private var selectedGeminiWebDayKey: String? = nil
 
     private static let museResetDateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -95,7 +127,7 @@ public struct OverviewTabView: View {
         if lower.contains("claude") || lower.contains("gpt") || lower.contains("anthropic") || lower.contains("openai") || lower.contains("sonnet") || lower.contains("opus") {
             return false
         }
-        return lower.contains("gemini") || lower.contains("neon") || lower.contains("hydrogen") || lower.contains("carbon") || lower.contains("argon")
+        return lower.contains("gemini") || lower.contains("neon") || lower.contains("helium") || lower.contains("hydrogen") || lower.contains("carbon") || lower.contains("argon")
     }
 
     public static func geminiWeeklyResetStartDate(from quota: AgyQuotaInfo?, now: Date = Date()) -> Date? {
@@ -354,8 +386,6 @@ public struct OverviewTabView: View {
         let effectiveTimeframe: CostTimeframe
         let activeBuckets: [UsageTimeBucket]
         let pinnedBucket: UsageTimeBucket?
-        let hoveredBucket: UsageTimeBucket?
-        let inspectedBucket: UsageTimeBucket?
         let bucketCostsById: [String: Double]
         let peakBucket: UsageTimeBucket?
         let maxBucketCost: Double
@@ -422,8 +452,6 @@ public struct OverviewTabView: View {
             sinceDate: geminiResetStartDate
         )
         let pinned = Self.pinnedBucket(for: selectedBucketId, in: buckets)
-        let hovered: UsageTimeBucket? = hoveredBucketId.flatMap { hid in buckets.first(where: { $0.id == hid }) }
-        let inspected = hovered ?? pinned
 
         var bucketCostsById: [String: Double] = [:]
         bucketCostsById.reserveCapacity(buckets.count)
@@ -570,8 +598,6 @@ public struct OverviewTabView: View {
             effectiveTimeframe: effectiveTimeframe,
             activeBuckets: buckets,
             pinnedBucket: pinned,
-            hoveredBucket: hovered,
-            inspectedBucket: inspected,
             bucketCostsById: bucketCostsById,
             peakBucket: peak,
             maxBucketCost: maxCost,
@@ -646,11 +672,10 @@ public struct OverviewTabView: View {
         .background(theme.surfacePrimary)
         .onChange(of: selectedTimeframe) { _, _ in
             selectedBucketId = nil
-            hoveredBucketId = nil
         }
         .onChange(of: selectedAccountTabId) { _, _ in
             selectedBucketId = nil
-            hoveredBucketId = nil
+            selectedGeminiWebDayKey = nil
         }
     }
 
@@ -870,7 +895,7 @@ public struct OverviewTabView: View {
         withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
             selectedAccountTabId = tabId
             selectedBucketId = nil
-            hoveredBucketId = nil
+            selectedGeminiWebDayKey = nil
         }
     }
 
@@ -1799,23 +1824,73 @@ public struct OverviewTabView: View {
         quota: GeminiWebQuotaInfo,
         accent: Color
     ) -> some View {
+        let now = Date()
         let rate = viewModel.geminiWebEffectiveDollarsPer1000Gxu
-        let todayCost = viewModel.geminiWebTodayEstimatedCost
-        let fiveHourUsedCost = quota.fiveHour?.usedCredits.map {
+        let resetStartDate = viewModel.geminiWebWeeklyResetStartDate(now: now)
+        let availableTimeframes: [GeminiWebTimeframe] = resetStartDate != nil
+            ? [.today, .threeDays, .sinceReset, .week, .month, .all]
+            : [.today, .threeDays, .week, .month, .all]
+        let storedTimeframe = GeminiWebTimeframe(rawValue: selectedGeminiWebTimeframeRaw) ?? .week
+        let effectiveTimeframe: GeminiWebTimeframe = (storedTimeframe == .sinceReset && resetStartDate == nil)
+            ? .week
+            : storedTimeframe
+
+        let buckets = viewModel.geminiWebDailyBuckets(
+            days: effectiveTimeframe.dayCount,
+            sinceDate: effectiveTimeframe == .sinceReset ? resetStartDate : nil,
+            now: now
+        )
+        let pinnedDay = selectedGeminiWebDayKey.flatMap { key in buckets.first(where: { $0.periodKey == key }) }
+
+        let totalCredits: Double
+        let totalCost: Double
+        if let pinnedDay {
+            totalCredits = pinnedDay.credits
+            totalCost = pinnedDay.estimatedCost
+        } else if effectiveTimeframe == .today {
+            totalCredits = viewModel.geminiWebTodayCredits
+            totalCost = viewModel.geminiWebTodayEstimatedCost
+        } else {
+            totalCredits = buckets.reduce(0.0) { $0 + $1.credits }
+            totalCost = GeminiWebCostLedger.estimatedUSD(forCredits: totalCredits, dollarsPer1000Gxu: rate)
+        }
+
+        let avgPerDayCost: Double? = {
+            guard pinnedDay == nil, effectiveTimeframe != .today, buckets.count > 1 else { return nil }
+            return totalCost / Double(buckets.count)
+        }()
+
+        let fhLimitFallback = viewModel.geminiWebCostLedger.lastKnownFiveHourLimit
+        let wkLimitFallback = viewModel.geminiWebCostLedger.lastKnownWeeklyLimit
+        let fiveHourUsedCost = quota.fiveHour?.usedCredits(fallbackLimit: fhLimitFallback).map {
             GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: rate)
         }
-        let fiveHourTotalValue = quota.fiveHour?.effectiveLimit.map {
+        let fiveHourTotalValue = quota.fiveHour?.effectiveLimit(fallbackLimit: fhLimitFallback).map {
             GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: rate)
         }
-        let weeklyUsedCost = quota.weekly?.usedCredits.map {
+        let weeklyUsedCost = quota.weekly?.usedCredits(fallbackLimit: wkLimitFallback).map {
             GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: rate)
         }
-        let weeklyTotalValue = quota.weekly?.effectiveLimit.map {
+        let weeklyTotalValue = quota.weekly?.effectiveLimit(fallbackLimit: wkLimitFallback).map {
             GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: rate)
         }
 
+        let heroSubtitle: String = {
+            if let pinnedDay {
+                return Self.dayHeaderFormatter.string(from: pinnedDay.date)
+            }
+            switch effectiveTimeframe {
+            case .today: return "Spent today"
+            case .threeDays: return "Last 3 days"
+            case .sinceReset: return "Since weekly reset"
+            case .week: return "Last 7 days"
+            case .month: return "Last 30 days"
+            case .all: return "All tracked days (\(buckets.count)d)"
+            }
+        }()
+
         return VStack(spacing: 0) {
-            // Header: Clean model identity + single badge (no cramped switcher)
+            // Header: Clean model identity + single badge
             HStack(spacing: 6) {
                 Circle()
                     .fill(accent)
@@ -1835,34 +1910,97 @@ public struct OverviewTabView: View {
 
             Rectangle().fill(theme.divider).frame(height: 1)
 
-            // Hero Row: Today vs. This Week (matches Pro / GCP spend card style)
+            // Timeframe Switcher (local hover state prevents parent redraws)
+            GeminiWebTimeframeSwitcherView(
+                timeframes: availableTimeframes,
+                selected: effectiveTimeframe,
+                resetStartDate: resetStartDate,
+                theme: theme,
+                dateFormatter: Self.museResetDateFormatter
+            ) { newTf in
+                withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
+                    selectedGeminiWebTimeframeRaw = newTf.rawValue
+                    selectedGeminiWebDayKey = nil
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+
+            Rectangle().fill(theme.divider).frame(height: 1)
+
+            // Hero Row: Total estimated spend + GXU & daily average
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(String(format: "$%.2f", todayCost))
+                    Text(String(format: "$%.2f", totalCost))
                         .font(.system(size: 20, weight: .bold, design: .monospaced))
-                        .foregroundStyle(todayCost > 0.005 ? theme.costGreen : theme.textPrimary)
+                        .foregroundStyle(totalCost > 0.005 ? accent : theme.textPrimary)
 
-                    Text("Spent today")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(theme.textSecondary)
+                    HStack(spacing: 6) {
+                        Text(heroSubtitle)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                            .lineLimit(1)
+
+                        if pinnedDay != nil {
+                            Button {
+                                withAnimation(.spring(response: 0.2, dampingFraction: 0.8)) {
+                                    selectedGeminiWebDayKey = nil
+                                }
+                            } label: {
+                                HStack(spacing: 2.5) {
+                                    Text("All \(buckets.count)d")
+                                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 7, weight: .bold))
+                                }
+                                .foregroundStyle(accent)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(accent.opacity(0.14)))
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
 
                 Spacer(minLength: 8)
 
-                if let weeklyUsedCost {
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text(String(format: "$%.2f", weeklyUsedCost))
-                            .font(.system(size: 14, weight: .bold, design: .monospaced))
-                            .foregroundStyle(theme.textPrimary)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(GeminiWebCostLedger.formatGxu(totalCredits))
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(theme.textPrimary)
 
-                        Text("Spent this week")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(theme.textSecondary)
+                    if let avg = avgPerDayCost {
+                        Text(String(format: "$%.2f / day avg", avg))
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(theme.textTertiary)
+                    } else if effectiveTimeframe == .today, let weeklyUsedCost {
+                        Text(String(format: "$%.2f this wk", weeklyUsedCost))
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(theme.textTertiary)
                     }
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
+
+            // Daily Trend Bar Graph (shown for 3d, Since Reset, 7d, 30d, All)
+            if effectiveTimeframe != .today && !buckets.isEmpty {
+                Rectangle().fill(theme.divider).frame(height: 1)
+
+                GeminiWebSpendChartView(
+                    buckets: buckets,
+                    selectedDayKey: $selectedGeminiWebDayKey,
+                    effectiveTimeframe: effectiveTimeframe,
+                    accent: accent,
+                    theme: theme,
+                    dayHeaderFormatter: Self.dayHeaderFormatter,
+                    weekdayFormatter: Self.weekdayFormatter,
+                    shortDateFormatter: Self.shortDateFormatter
+                )
+                .padding(9)
+            }
 
             // Window Breakdown: Spent of Total Limit (directly tied to the % bars above)
             if let fiveHour = quota.fiveHour, let used = fiveHourUsedCost, let total = fiveHourTotalValue {
@@ -1898,9 +2036,10 @@ public struct OverviewTabView: View {
 
                 Spacer(minLength: 4)
 
-                if viewModel.geminiWebCostLedger.totalTrackedCredits > 0 {
+                if viewModel.geminiWebCostLedger.totalTrackedCredits > 0 || !viewModel.geminiWebCostLedger.sameDayFloorByDayKey.isEmpty {
                     Button {
                         withAnimation(.easeInOut(duration: 0.15)) {
+                            selectedGeminiWebDayKey = nil
                             viewModel.resetGeminiWebCostLedger()
                         }
                     } label: {
@@ -2239,57 +2378,19 @@ public struct OverviewTabView: View {
 
     private func spendSummaryPanel(accentColor: Color, snapshot: RenderSnapshot, subline: () -> String) -> some View {
         VStack(spacing: 0) {
-            // Compact Timeframe Switcher
-            HStack(spacing: 2) {
-                ForEach(snapshot.availableTimeframes) { tf in
-                    let isSelected = (snapshot.effectiveTimeframe == tf)
-                    let isHovered = (hoveredTimeframe == tf)
-                    let tooltip: String = {
-                        if tf == .sinceReset, let resetStart = snapshot.geminiResetStartDate {
-                            return "Since Gemini weekly reset (\(Self.museResetDateFormatter.string(from: resetStart)))"
-                        }
-                        return tf.rawValue
-                    }()
-                    Button {
-                        withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
-                            selectedTimeframe = tf
-                            selectedBucketId = nil
-                            hoveredBucketId = nil
-                        }
-                    } label: {
-                        Text(tf.compactLabel)
-                            .font(.system(size: 9.5, weight: isSelected ? .semibold : .medium, design: .monospaced))
-                            .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.82)
-                            .padding(.horizontal, 4)
-                            .frame(maxWidth: .infinity, minHeight: 22)
-                            .background(
-                                RoundedRectangle(cornerRadius: 5)
-                                    .fill(isSelected ? theme.cardFillHovered : (isHovered ? theme.cardFillHovered.opacity(0.55) : Color.clear))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 5)
-                                    .stroke(isSelected ? theme.cardStroke : Color.clear, lineWidth: 0.5)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 5))
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { isOver in
-                        if isOver {
-                            hoveredTimeframe = tf
-                        } else if hoveredTimeframe == tf {
-                            hoveredTimeframe = nil
-                        }
-                    }
-                    .help(tooltip)
+            // Compact Timeframe Switcher (local hover state prevents full OverviewTabView redraws)
+            TimeframeSwitcherView(
+                timeframes: snapshot.availableTimeframes,
+                selected: snapshot.effectiveTimeframe,
+                resetStartDate: snapshot.geminiResetStartDate,
+                theme: theme,
+                dateFormatter: Self.museResetDateFormatter
+            ) { tf in
+                withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
+                    selectedTimeframe = tf
+                    selectedBucketId = nil
                 }
             }
-            .padding(2)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(theme.surfaceSecondary)
-            )
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
 
@@ -2435,209 +2536,29 @@ public struct OverviewTabView: View {
     // MARK: - Daily Spend Bar Graph Component
 
     private func dailySpendBarGraph(snapshot: RenderSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            dailySpendHeaderRow(snapshot: snapshot)
-            dailySpendBarCanvas(snapshot: snapshot)
-            dailySpendXAxis(snapshot: snapshot)
+        let bars: [DailySpendChartView.BarItem] = snapshot.activeBuckets.map { bucket in
+            DailySpendChartView.BarItem(
+                id: bucket.id,
+                date: bucket.date,
+                cost: snapshot.bucketCostsById[bucket.id] ?? 0.0,
+                tokens: effectiveBucketTokens(bucket, snapshot: snapshot),
+                queries: effectiveBucketQueries(bucket, snapshot: snapshot)
+            )
         }
-        .padding(8)
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(theme.surfaceSecondary.opacity(0.45))
+        return DailySpendChartView(
+            bars: bars,
+            selectedBucketId: $selectedBucketId,
+            peakBucketId: snapshot.peakBucket?.id,
+            maxCost: snapshot.maxBucketCost,
+            isWideBars: (snapshot.effectiveTimeframe == .week || snapshot.effectiveTimeframe == .sinceReset) && snapshot.activeBuckets.count <= 8,
+            isMonthBars: snapshot.effectiveTimeframe == .month,
+            isWeekdayAxis: snapshot.effectiveTimeframe == .week || snapshot.activeBuckets.count <= 7,
+            accentTint: (snapshot.accountFilter == .gcp) ? Color.blue : theme.costGreen,
+            theme: theme,
+            dayHeaderFormatter: Self.dayHeaderFormatter,
+            weekdayFormatter: Self.weekdayFormatter,
+            shortDateFormatter: Self.shortDateFormatter
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6)
-                .stroke(theme.cardStroke.opacity(0.6), lineWidth: 0.5)
-        )
-    }
-
-    private func dailySpendHeaderRow(snapshot: RenderSnapshot) -> some View {
-        let accentTint = (snapshot.accountFilter == .gcp) ? Color.blue : theme.costGreen
-        return HStack(alignment: .center) {
-            if let inspected = snapshot.inspectedBucket {
-                HStack(spacing: 4.5) {
-                    Text(Self.dayHeaderFormatter.string(from: inspected.date).uppercased())
-                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(theme.textPrimary)
-
-                    Text("·")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(theme.textTertiary)
-
-                    Text(String(format: "$%.2f", snapshot.bucketCostsById[inspected.id] ?? 0.0))
-                        .font(.system(size: 9, weight: .black, design: .monospaced))
-                        .foregroundStyle(accentTint)
-
-                    Text("·")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(theme.textTertiary)
-
-                    Text("\(formatCompactTokens(effectiveBucketTokens(inspected, snapshot: snapshot))) · \(effectiveBucketQueries(inspected, snapshot: snapshot))q")
-                        .font(.system(size: 8, weight: .medium, design: .monospaced))
-                        .foregroundStyle(theme.textSecondary)
-                }
-            } else {
-                Text("DAILY SPEND")
-                    .font(.system(size: 8.5, weight: .black, design: .monospaced))
-                    .foregroundStyle(theme.textSecondary)
-            }
-
-            Spacer()
-
-            if snapshot.pinnedBucket != nil {
-                Button {
-                    withAnimation(.spring(response: 0.2, dampingFraction: 0.8)) {
-                        selectedBucketId = nil
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        Text("Reset")
-                            .font(.system(size: 7.5, weight: .bold, design: .monospaced))
-                        Image(systemName: "xmark")
-                            .font(.system(size: 6.5, weight: .bold))
-                    }
-                    .foregroundStyle(theme.textPrimary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(theme.surfaceSecondary))
-                    .overlay(Capsule().stroke(theme.cardStroke, lineWidth: 0.5))
-                }
-                .buttonStyle(.plain)
-            } else if let peak = snapshot.peakBucket {
-                Text(String(format: "PEAK: $%.2f (%@)", snapshot.bucketCostsById[peak.id] ?? 0.0, Self.shortDateFormatter.string(from: peak.date)))
-                    .font(.system(size: 8, weight: .bold, design: .monospaced))
-                    .foregroundStyle(accentTint)
-            }
-        }
-    }
-
-    private func dailySpendBarCanvas(snapshot: RenderSnapshot) -> some View {
-        let peakId = snapshot.peakBucket?.id
-        let maxCost = snapshot.maxBucketCost
-        let accountFilter = snapshot.accountFilter
-        let isWideBars = (snapshot.effectiveTimeframe == .week || snapshot.effectiveTimeframe == .sinceReset) && snapshot.activeBuckets.count <= 8
-
-        return GeometryReader { geo in
-            let canvasHeight = geo.size.height
-            let spacing: CGFloat = isWideBars ? 6.0 : 2.5
-            let maxBarWidth: CGFloat = isWideBars ? 34 : (snapshot.effectiveTimeframe == .month ? 12 : 8)
-            let cornerRadius: CGFloat = isWideBars ? 3 : 2
-
-            HStack(alignment: .bottom, spacing: spacing) {
-                ForEach(snapshot.activeBuckets) { bucket in
-                    let cost = snapshot.bucketCostsById[bucket.id] ?? 0.0
-                    let isHovered = (hoveredBucketId == bucket.id)
-                    let isPinned = (selectedBucketId == bucket.id)
-                    let isInspected = isHovered || isPinned
-                    let isPeak = (peakId == bucket.id)
-
-                    let barHeight: CGFloat = {
-                        if cost <= 0 { return 3.0 }
-                        let ratio = CGFloat(cost / maxCost)
-                        return max(6.0, canvasHeight * ratio)
-                    }()
-
-                    VStack(spacing: 0) {
-                        Spacer(minLength: 0)
-
-                        RoundedRectangle(cornerRadius: cornerRadius)
-                            .fill(barFillColor(isInspected: isInspected, isPeak: isPeak, cost: cost, accountFilter: accountFilter))
-                            .frame(height: barHeight)
-                            .overlay(
-                                barOverlay(isInspected: isInspected, isPeak: isPeak, cost: cost, cornerRadius: cornerRadius)
-                            )
-                    }
-                    .frame(maxWidth: maxBarWidth, maxHeight: .infinity)
-                    .frame(maxWidth: .infinity)
-                    .contentShape(Rectangle())
-                    .onHover { isOver in
-                        if isOver {
-                            hoveredBucketId = bucket.id
-                        } else if hoveredBucketId == bucket.id {
-                            hoveredBucketId = nil
-                        }
-                    }
-                    .onTapGesture {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
-                            if selectedBucketId == bucket.id {
-                                selectedBucketId = nil
-                            } else {
-                                selectedBucketId = bucket.id
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        .frame(height: 62)
-    }
-
-    private func barFillColor(isInspected: Bool, isPeak: Bool, cost: Double, accountFilter: AccountFilter) -> Color {
-        let baseTint = (accountFilter == .gcp) ? Color.blue : theme.costGreen
-        if isInspected {
-            return baseTint
-        } else if isPeak && cost > 0 {
-            return baseTint
-        } else if cost > 0 {
-            return baseTint.opacity(0.48)
-        } else {
-            return theme.surfaceSecondary.opacity(0.8)
-        }
-    }
-
-    @ViewBuilder
-    private func barOverlay(isInspected: Bool, isPeak: Bool, cost: Double, cornerRadius: CGFloat) -> some View {
-        if isInspected {
-            RoundedRectangle(cornerRadius: cornerRadius)
-                .stroke(Color.white.opacity(0.9), lineWidth: 1.2)
-        } else if isPeak && cost > 0 {
-            VStack {
-                RoundedRectangle(cornerRadius: cornerRadius)
-                    .fill(Color.white.opacity(0.75))
-                    .frame(height: 1.5)
-                Spacer()
-            }
-        }
-    }
-
-    private func dailySpendXAxis(snapshot: RenderSnapshot) -> some View {
-        let buckets = snapshot.activeBuckets
-        let inspectedId = snapshot.inspectedBucket?.id
-
-        return Group {
-            if snapshot.effectiveTimeframe == .week || buckets.count <= 7 {
-                HStack(spacing: 6) {
-                    ForEach(buckets) { bucket in
-                        let isInspected = (inspectedId == bucket.id)
-                        Text(Self.weekdayFormatter.string(from: bucket.date))
-                            .font(.system(size: 7.5, weight: isInspected ? .bold : .medium, design: .monospaced))
-                            .foregroundStyle(isInspected ? theme.textPrimary : theme.textTertiary)
-                            .frame(maxWidth: .infinity)
-                    }
-                }
-            } else {
-                let tickIndices = Self.computeTickIndices(totalCount: buckets.count)
-
-                HStack {
-                    ForEach(Array(tickIndices.enumerated()), id: \.offset) { i, idx in
-                        let b = buckets[idx]
-                        let isLast = (idx == buckets.count - 1)
-                        let isToday = isLast && Calendar.current.isDateInToday(b.date)
-                        let labelText = isToday ? "Today" : Self.shortDateFormatter.string(from: b.date)
-                        let isInspected = (inspectedId == b.id)
-
-                        Text(labelText)
-                            .font(.system(size: 7.5, weight: isInspected ? .bold : .medium, design: .monospaced))
-                            .foregroundStyle(isInspected ? theme.textPrimary : theme.textTertiary)
-
-                        if i < tickIndices.count - 1 {
-                            Spacer()
-                        }
-                    }
-                }
-                .padding(.horizontal, 2)
-            }
-        }
     }
 
     // MARK: - Helpers & Color Resolvers
@@ -2671,6 +2592,7 @@ public struct OverviewTabView: View {
     private func readableGroupTitle(_ displayName: String) -> String {
         let lower = displayName.lowercased()
         if lower.contains("neon") { return "Gemini 4 Neon" }
+        if lower.contains("helium") { return "Gemini 4 Helium" }
         if lower.contains("hydrogen") { return "Gemini 4 Hydrogen" }
         if lower.contains("carbon") { return "Gemini 4 Carbon" }
         if lower.contains("argon") { return "Gemini 4 Argon" }
@@ -2710,7 +2632,7 @@ public struct OverviewTabView: View {
 
     private func modelAccentColor(_ name: String) -> Color {
         let lower = name.lowercased()
-        if lower.contains("neon") || lower.contains("argon") || lower.contains("carbon") || lower.contains("hydrogen") {
+        if lower.contains("neon") || lower.contains("argon") || lower.contains("carbon") || lower.contains("helium") || lower.contains("hydrogen") {
             return theme.geminiAccent
         } else if lower.contains("claude") || lower.contains("opus") || lower.contains("sonnet") {
             return theme.claudeAccent
@@ -2835,5 +2757,527 @@ private struct AccountNavigationRow<Content: View>: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+    }
+}
+
+private struct TimeframeSwitcherView: View {
+    let timeframes: [OverviewTabView.CostTimeframe]
+    let selected: OverviewTabView.CostTimeframe
+    let resetStartDate: Date?
+    let theme: ThemeColors
+    let dateFormatter: DateFormatter
+    let onSelect: (OverviewTabView.CostTimeframe) -> Void
+
+    @State private var hoveredTimeframe: OverviewTabView.CostTimeframe? = nil
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(timeframes) { tf in
+                let isSelected = (selected == tf)
+                let isHovered = (hoveredTimeframe == tf)
+                let tooltip: String = {
+                    if tf == .sinceReset, let resetStartDate {
+                        return "Since Gemini weekly reset (\(dateFormatter.string(from: resetStartDate)))"
+                    }
+                    return tf.rawValue
+                }()
+                Button {
+                    onSelect(tf)
+                } label: {
+                    Text(tf.compactLabel)
+                        .font(.system(size: 9.5, weight: isSelected ? .semibold : .medium, design: .monospaced))
+                        .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                        .padding(.horizontal, 4)
+                        .frame(maxWidth: .infinity, minHeight: 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(isSelected ? theme.cardFillHovered : (isHovered ? theme.cardFillHovered.opacity(0.55) : Color.clear))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5)
+                                .stroke(isSelected ? theme.cardStroke : Color.clear, lineWidth: 0.5)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .onHover { isOver in
+                    if isOver {
+                        hoveredTimeframe = tf
+                    } else if hoveredTimeframe == tf {
+                        hoveredTimeframe = nil
+                    }
+                }
+                .help(tooltip)
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(theme.surfaceSecondary)
+        )
+    }
+}
+
+private struct GeminiWebTimeframeSwitcherView: View {
+    let timeframes: [OverviewTabView.GeminiWebTimeframe]
+    let selected: OverviewTabView.GeminiWebTimeframe
+    let resetStartDate: Date?
+    let theme: ThemeColors
+    let dateFormatter: DateFormatter
+    let onSelect: (OverviewTabView.GeminiWebTimeframe) -> Void
+
+    @State private var hoveredTimeframe: OverviewTabView.GeminiWebTimeframe? = nil
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(timeframes) { tf in
+                let isSelected = (selected == tf)
+                let isHovered = (hoveredTimeframe == tf)
+                let tooltip: String = {
+                    if tf == .sinceReset, let resetStartDate {
+                        return "Since Gemini Web weekly reset (\(dateFormatter.string(from: resetStartDate)))"
+                    }
+                    return tf.rawValue
+                }()
+                Button {
+                    onSelect(tf)
+                } label: {
+                    Text(tf.compactLabel)
+                        .font(.system(size: 9.5, weight: isSelected ? .semibold : .medium, design: .monospaced))
+                        .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .padding(.horizontal, 4)
+                        .frame(maxWidth: .infinity, minHeight: 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(isSelected ? theme.cardFillHovered : (isHovered ? theme.cardFillHovered.opacity(0.55) : Color.clear))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5)
+                                .stroke(isSelected ? theme.cardStroke : Color.clear, lineWidth: 0.5)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .onHover { isOver in
+                    if isOver {
+                        hoveredTimeframe = tf
+                    } else if hoveredTimeframe == tf {
+                        hoveredTimeframe = nil
+                    }
+                }
+                .help(tooltip)
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(theme.surfaceSecondary)
+        )
+    }
+}
+
+private struct DailySpendChartView: View {
+    struct BarItem: Identifiable {
+        let id: String
+        let date: Date
+        let cost: Double
+        let tokens: Int
+        let queries: Int
+    }
+
+    let bars: [BarItem]
+    @Binding var selectedBucketId: String?
+    let peakBucketId: String?
+    let maxCost: Double
+    let isWideBars: Bool
+    let isMonthBars: Bool
+    let isWeekdayAxis: Bool
+    let accentTint: Color
+    let theme: ThemeColors
+    let dayHeaderFormatter: DateFormatter
+    let weekdayFormatter: DateFormatter
+    let shortDateFormatter: DateFormatter
+
+    @State private var hoveredBucketId: String? = nil
+
+    private var inspectedBar: BarItem? {
+        if let hid = hoveredBucketId, let bar = bars.first(where: { $0.id == hid }) {
+            return bar
+        }
+        if let sid = selectedBucketId, let bar = bars.first(where: { $0.id == sid }) {
+            return bar
+        }
+        return nil
+    }
+
+    private var peakBar: BarItem? {
+        guard let pid = peakBucketId else { return nil }
+        return bars.first(where: { $0.id == pid })
+    }
+
+    private func compactTokens(_ count: Int) -> String {
+        if count >= 1_000_000_000 {
+            return String(format: "%.1fB", Double(count) / 1_000_000_000.0)
+        } else if count >= 1_000_000 {
+            return String(format: "%.1fM", Double(count) / 1_000_000.0)
+        } else if count >= 1_000 {
+            return String(format: "%.0fk", Double(count) / 1_000.0)
+        }
+        return "\(count)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center) {
+                if let inspected = inspectedBar {
+                    HStack(spacing: 4.5) {
+                        Text(dayHeaderFormatter.string(from: inspected.date).uppercased())
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(theme.textPrimary)
+                        Text("·")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(theme.textTertiary)
+                        Text(String(format: "$%.2f", inspected.cost))
+                            .font(.system(size: 9, weight: .black, design: .monospaced))
+                            .foregroundStyle(accentTint)
+                        Text("·")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(theme.textTertiary)
+                        Text("\(compactTokens(inspected.tokens)) · \(inspected.queries)q")
+                            .font(.system(size: 8, weight: .medium, design: .monospaced))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                } else {
+                    Text("DAILY SPEND")
+                        .font(.system(size: 8.5, weight: .black, design: .monospaced))
+                        .foregroundStyle(theme.textSecondary)
+                }
+
+                Spacer()
+
+                if selectedBucketId != nil {
+                    Button {
+                        withAnimation(.spring(response: 0.2, dampingFraction: 0.8)) {
+                            selectedBucketId = nil
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("Reset")
+                                .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                            Image(systemName: "xmark")
+                                .font(.system(size: 6.5, weight: .bold))
+                        }
+                        .foregroundStyle(theme.textPrimary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(theme.surfaceSecondary))
+                        .overlay(Capsule().stroke(theme.cardStroke, lineWidth: 0.5))
+                    }
+                    .buttonStyle(.plain)
+                } else if let peak = peakBar {
+                    Text(String(format: "PEAK: $%.2f (%@)", peak.cost, shortDateFormatter.string(from: peak.date)))
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .foregroundStyle(accentTint)
+                }
+            }
+
+            GeometryReader { geo in
+                let canvasHeight = geo.size.height
+                let spacing: CGFloat = isWideBars ? 6.0 : 2.5
+                let maxBarWidth: CGFloat = isWideBars ? 34 : (isMonthBars ? 12 : 8)
+                let cornerRadius: CGFloat = isWideBars ? 3 : 2
+
+                HStack(alignment: .bottom, spacing: spacing) {
+                    ForEach(bars) { bar in
+                        let isHovered = (hoveredBucketId == bar.id)
+                        let isPinned = (selectedBucketId == bar.id)
+                        let isInspected = isHovered || isPinned
+                        let isPeak = (peakBucketId == bar.id)
+                        let barHeight: CGFloat = bar.cost <= 0 ? 3.0 : max(6.0, canvasHeight * CGFloat(bar.cost / maxCost))
+                        let fill: Color = (isInspected || (isPeak && bar.cost > 0))
+                            ? accentTint
+                            : (bar.cost > 0 ? accentTint.opacity(0.48) : theme.surfaceSecondary.opacity(0.8))
+
+                        VStack(spacing: 0) {
+                            Spacer(minLength: 0)
+                            RoundedRectangle(cornerRadius: cornerRadius)
+                                .fill(fill)
+                                .frame(height: barHeight)
+                                .overlay(
+                                    Group {
+                                        if isInspected {
+                                            RoundedRectangle(cornerRadius: cornerRadius)
+                                                .stroke(Color.white.opacity(0.9), lineWidth: 1.2)
+                                        } else if isPeak && bar.cost > 0 {
+                                            VStack {
+                                                RoundedRectangle(cornerRadius: cornerRadius)
+                                                    .fill(Color.white.opacity(0.75))
+                                                    .frame(height: 1.5)
+                                                Spacer()
+                                            }
+                                        }
+                                    }
+                                )
+                        }
+                        .frame(maxWidth: maxBarWidth, maxHeight: .infinity)
+                        .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
+                        .onHover { isOver in
+                            if isOver {
+                                hoveredBucketId = bar.id
+                            } else if hoveredBucketId == bar.id {
+                                hoveredBucketId = nil
+                            }
+                        }
+                        .onTapGesture {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
+                                selectedBucketId = (selectedBucketId == bar.id) ? nil : bar.id
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(height: 62)
+
+            if isWeekdayAxis {
+                let inspectedId = inspectedBar?.id
+                HStack(spacing: 6) {
+                    ForEach(bars) { bar in
+                        let isInspected = (inspectedId == bar.id)
+                        Text(weekdayFormatter.string(from: bar.date))
+                            .font(.system(size: 7.5, weight: isInspected ? .bold : .medium, design: .monospaced))
+                            .foregroundStyle(isInspected ? theme.textPrimary : theme.textTertiary)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+            } else {
+                let tickIndices = OverviewTabView.computeTickIndices(totalCount: bars.count)
+                let inspectedId = inspectedBar?.id
+                HStack {
+                    ForEach(Array(tickIndices.enumerated()), id: \.offset) { i, idx in
+                        let b = bars[idx]
+                        let isLast = (idx == bars.count - 1)
+                        let isToday = isLast && Calendar.current.isDateInToday(b.date)
+                        let labelText = isToday ? "Today" : shortDateFormatter.string(from: b.date)
+                        let isInspected = (inspectedId == b.id)
+
+                        Text(labelText)
+                            .font(.system(size: 7.5, weight: isInspected ? .bold : .medium, design: .monospaced))
+                            .foregroundStyle(isInspected ? theme.textPrimary : theme.textTertiary)
+
+                        if i < tickIndices.count - 1 {
+                            Spacer()
+                        }
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(theme.surfaceSecondary.opacity(0.45))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(theme.cardStroke.opacity(0.6), lineWidth: 0.5)
+        )
+    }
+}
+
+private struct GeminiWebSpendChartView: View {
+    let buckets: [GeminiWebDailyBucket]
+    @Binding var selectedDayKey: String?
+    let effectiveTimeframe: OverviewTabView.GeminiWebTimeframe
+    let accent: Color
+    let theme: ThemeColors
+    let dayHeaderFormatter: DateFormatter
+    let weekdayFormatter: DateFormatter
+    let shortDateFormatter: DateFormatter
+
+    @State private var hoveredDayKey: String? = nil
+
+    private var peakBucket: GeminiWebDailyBucket? {
+        buckets.filter { $0.estimatedCost > 0 }.max { $0.estimatedCost < $1.estimatedCost }
+    }
+
+    private var maxCost: Double {
+        max(0.0001, peakBucket?.estimatedCost ?? 0.0)
+    }
+
+    private var inspectedBucket: GeminiWebDailyBucket? {
+        if let hid = hoveredDayKey, let b = buckets.first(where: { $0.periodKey == hid }) {
+            return b
+        }
+        if let sid = selectedDayKey, let b = buckets.first(where: { $0.periodKey == sid }) {
+            return b
+        }
+        return nil
+    }
+
+    var body: some View {
+        let isWideBars = buckets.count <= 8
+        let peakId = peakBucket?.id
+        let isWeekdayAxis = buckets.count <= 7
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center) {
+                if let inspected = inspectedBucket {
+                    HStack(spacing: 4.5) {
+                        Text(dayHeaderFormatter.string(from: inspected.date).uppercased())
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(theme.textPrimary)
+                        Text("·")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(theme.textTertiary)
+                        Text(String(format: "$%.2f", inspected.estimatedCost))
+                            .font(.system(size: 9, weight: .black, design: .monospaced))
+                            .foregroundStyle(accent)
+                        Text("·")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(theme.textTertiary)
+                        Text(GeminiWebCostLedger.formatGxu(inspected.credits))
+                            .font(.system(size: 8, weight: .medium, design: .monospaced))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                } else {
+                    Text("DAILY TREND")
+                        .font(.system(size: 8.5, weight: .black, design: .monospaced))
+                        .foregroundStyle(theme.textSecondary)
+                }
+
+                Spacer()
+
+                if selectedDayKey != nil {
+                    Button {
+                        withAnimation(.spring(response: 0.2, dampingFraction: 0.8)) {
+                            selectedDayKey = nil
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("Reset")
+                                .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                            Image(systemName: "xmark")
+                                .font(.system(size: 6.5, weight: .bold))
+                        }
+                        .foregroundStyle(theme.textPrimary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(theme.surfaceSecondary))
+                        .overlay(Capsule().stroke(theme.cardStroke, lineWidth: 0.5))
+                    }
+                    .buttonStyle(.plain)
+                } else if let peak = peakBucket {
+                    Text(String(format: "PEAK: $%.2f (%@)", peak.estimatedCost, shortDateFormatter.string(from: peak.date)))
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .foregroundStyle(accent)
+                }
+            }
+
+            GeometryReader { geo in
+                let canvasHeight = geo.size.height
+                let spacing: CGFloat = isWideBars ? 6.0 : 2.5
+                let maxBarWidth: CGFloat = isWideBars ? 34 : (effectiveTimeframe == .month ? 12 : 8)
+                let cornerRadius: CGFloat = isWideBars ? 3 : 2
+
+                HStack(alignment: .bottom, spacing: spacing) {
+                    ForEach(buckets) { bucket in
+                        let isHovered = (hoveredDayKey == bucket.periodKey)
+                        let isPinned = (selectedDayKey == bucket.periodKey)
+                        let isInspected = isHovered || isPinned
+                        let isPeak = (peakId == bucket.id)
+                        let barHeight: CGFloat = bucket.estimatedCost <= 0 ? 3.0 : max(6.0, canvasHeight * CGFloat(bucket.estimatedCost / maxCost))
+                        let fill: Color = (isInspected || (isPeak && bucket.estimatedCost > 0))
+                            ? accent
+                            : (bucket.estimatedCost > 0 ? accent.opacity(0.48) : theme.surfaceSecondary.opacity(0.8))
+
+                        VStack(spacing: 0) {
+                            Spacer(minLength: 0)
+                            RoundedRectangle(cornerRadius: cornerRadius)
+                                .fill(fill)
+                                .frame(height: barHeight)
+                                .overlay(
+                                    Group {
+                                        if isInspected {
+                                            RoundedRectangle(cornerRadius: cornerRadius)
+                                                .stroke(Color.white.opacity(0.9), lineWidth: 1.2)
+                                        } else if isPeak && bucket.estimatedCost > 0 {
+                                            VStack {
+                                                RoundedRectangle(cornerRadius: cornerRadius)
+                                                    .fill(Color.white.opacity(0.75))
+                                                    .frame(height: 1.5)
+                                                Spacer()
+                                            }
+                                        }
+                                    }
+                                )
+                        }
+                        .frame(maxWidth: maxBarWidth, maxHeight: .infinity)
+                        .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
+                        .onHover { isOver in
+                            if isOver {
+                                hoveredDayKey = bucket.periodKey
+                            } else if hoveredDayKey == bucket.periodKey {
+                                hoveredDayKey = nil
+                            }
+                        }
+                        .onTapGesture {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
+                                selectedDayKey = (selectedDayKey == bucket.periodKey) ? nil : bucket.periodKey
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(height: 62)
+
+            if isWeekdayAxis {
+                let inspectedId = inspectedBucket?.id
+                HStack(spacing: 6) {
+                    ForEach(buckets) { bucket in
+                        let isInspected = (inspectedId == bucket.id)
+                        Text(weekdayFormatter.string(from: bucket.date))
+                            .font(.system(size: 7.5, weight: isInspected ? .bold : .medium, design: .monospaced))
+                            .foregroundStyle(isInspected ? theme.textPrimary : theme.textTertiary)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+            } else {
+                let tickIndices = OverviewTabView.computeTickIndices(totalCount: buckets.count)
+                let inspectedId = inspectedBucket?.id
+                HStack {
+                    ForEach(Array(tickIndices.enumerated()), id: \.offset) { i, idx in
+                        let b = buckets[idx]
+                        let isLast = (idx == buckets.count - 1)
+                        let isToday = isLast && Calendar.current.isDateInToday(b.date)
+                        let labelText = isToday ? "Today" : shortDateFormatter.string(from: b.date)
+                        let isInspected = (inspectedId == b.id)
+
+                        Text(labelText)
+                            .font(.system(size: 7.5, weight: isInspected ? .bold : .medium, design: .monospaced))
+                            .foregroundStyle(isInspected ? theme.textPrimary : theme.textTertiary)
+
+                        if i < tickIndices.count - 1 {
+                            Spacer()
+                        }
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(theme.surfaceSecondary.opacity(0.45))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(theme.cardStroke.opacity(0.6), lineWidth: 0.5)
+        )
     }
 }

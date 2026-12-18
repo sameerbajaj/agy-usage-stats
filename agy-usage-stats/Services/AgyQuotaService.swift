@@ -251,8 +251,15 @@ public actor AgyQuotaService {
     private static var bucketResetObservations: [String: ResetTimeObservation] = [:]
     private static let cacheTTL: TimeInterval = 4.0
     private static let nilCacheTTL: TimeInterval = 15.0
-    private static let portsCacheTTL: TimeInterval = 5.0
+    private static let portsCacheTTL: TimeInterval = 15.0
     private static let quotaLock = NSLock()
+    private static var _persistedQuotaVersion: UInt64 = 0
+    public static var persistedQuotaVersion: UInt64 {
+        quotaLock.withLock { _persistedQuotaVersion }
+    }
+    private static let listenRegex = try? NSRegularExpression(pattern: #":(\d+)\s+\(LISTEN\)"#)
+    private static let csrfRegex = try? NSRegularExpression(pattern: #"--csrf_token=([^\s]+)"#)
+    private static let envCsrfRegex = try? NSRegularExpression(pattern: #"ANTIGRAVITY_CSRF_TOKEN=([^\s]+)"#)
 
     public static var hasActiveSession: Bool {
         quotaLock.lock()
@@ -468,6 +475,7 @@ public actor AgyQuotaService {
         if resolvedStore === defaultStore {
             let (dictSnapshot, updatedPeaks): ([String: AgyQuotaInfo], [String: Int]?) = quotaLock.withLock {
                 _persistedQuotasByEmail[emailKey] = info
+                _persistedQuotaVersion &+= 1
                 let peaks = info.googleOneAiCredits.flatMap {
                     updatePeakGoogleOneAiCreditsUnlocked(emailKey: emailKey, credits: $0, userDefaults: resolvedStore)
                 }
@@ -495,6 +503,7 @@ public actor AgyQuotaService {
         if let dictData = try? JSONEncoder().encode(dict) {
             resolvedStore.set(dictData, forKey: persistedQuotasByEmailKey)
         }
+        quotaLock.withLock { _persistedQuotaVersion &+= 1 }
     }
 
     public static func savePersistedQuota(_ info: AgyQuotaInfo, userDefaults: UserDefaults = .standard) {
@@ -505,6 +514,7 @@ public actor AgyQuotaService {
         if resolvedStore === defaultStore {
             let (dictSnapshot, updatedPeaks): ([String: AgyQuotaInfo], [String: Int]?) = quotaLock.withLock {
                 _lastKnownSubscriptionQuota = info
+                _persistedQuotaVersion &+= 1
                 var peaks: [String: Int]? = nil
                 if let emailKey = normalizeEmailKey(info.email) {
                     _persistedQuotasByEmail[emailKey] = info
@@ -544,6 +554,7 @@ public actor AgyQuotaService {
         if let dictData = try? JSONEncoder().encode(dict) {
             resolvedStore.set(dictData, forKey: persistedQuotasByEmailKey)
         }
+        quotaLock.withLock { _persistedQuotaVersion &+= 1 }
     }
 
     public static func removePersistedAccount(_ email: String, userDefaults: UserDefaults? = nil) {
@@ -554,6 +565,7 @@ public actor AgyQuotaService {
         if resolvedStore === defaultStore {
             let (dictSnapshot, removedLast, updatedPeaks): ([String: AgyQuotaInfo], Bool, [String: Int]?) = quotaLock.withLock {
                 _persistedQuotasByEmail.removeValue(forKey: emailKey)
+                _persistedQuotaVersion &+= 1
                 var clearedLast = false
                 if let last = _lastKnownSubscriptionQuota, normalizeEmailKey(last.email) == emailKey {
                     _lastKnownSubscriptionQuota = nil
@@ -593,6 +605,7 @@ public actor AgyQuotaService {
         if peaks.removeValue(forKey: emailKey) != nil {
             resolvedStore.set(peaks, forKey: peakGoogleOneAiCreditsKey)
         }
+        quotaLock.withLock { _persistedQuotaVersion &+= 1 }
     }
 
     public static func clearCache(clearActivePort: Bool = false) {
@@ -814,7 +827,7 @@ public actor AgyQuotaService {
         var discovered: [DiscoveredPort] = []
         var candidatePids = Set<Int>()
         let lines = lsofOutput.components(separatedBy: .newlines)
-        let listenRegex = try? NSRegularExpression(pattern: #":(\d+)\s+\(LISTEN\)"#)
+        let listenRegex = Self.listenRegex
 
         for line in lines {
             let tokens = line.split(separator: " ", omittingEmptySubsequences: true)
@@ -844,8 +857,8 @@ public actor AgyQuotaService {
 
         if let psOutput = runCommand(executable: "/bin/ps", arguments: ["-E", "-o", "pid=,etime=,command=", "-p", pidArg]) ??
                           runCommand(executable: "/bin/ps", arguments: ["-o", "pid=,etime=,command=", "-p", pidArg]) {
-            let csrfRegex = try? NSRegularExpression(pattern: #"--csrf_token=([^\s]+)"#)
-            let envCsrfRegex = try? NSRegularExpression(pattern: #"ANTIGRAVITY_CSRF_TOKEN=([^\s]+)"#)
+            let csrfRegex = Self.csrfRegex
+            let envCsrfRegex = Self.envCsrfRegex
 
             for psLine in psOutput.components(separatedBy: .newlines) {
                 let trimmed = psLine.trimmingCharacters(in: .whitespacesAndNewlines)

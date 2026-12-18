@@ -156,6 +156,17 @@ nonisolated public struct AgyQuotaBucket: Identifiable, Codable, Equatable, Hash
     public let resetTime: String?
     /// Optional server/drift-verified flag: `false` when consecutive polls show `resetTime` sliding forward with wall-clock time (timer not started), `true` when anchored and counting down.
     public let isTimerStarted: Bool?
+    private let _parsedResetDate: Date?
+
+    private enum CodingKeys: String, CodingKey {
+        case bucketId
+        case displayName
+        case remainingFraction
+        case resetDescription
+        case disabled
+        case resetTime
+        case isTimerStarted
+    }
 
     public init(
         bucketId: String,
@@ -173,11 +184,23 @@ nonisolated public struct AgyQuotaBucket: Identifiable, Codable, Equatable, Hash
         self.disabled = disabled
         self.resetTime = resetTime
         self.isTimerStarted = isTimerStarted
+        self._parsedResetDate = resetTime.flatMap { AgyQuotaInfo.parseResetTime($0) }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.bucketId = try container.decode(String.self, forKey: .bucketId)
+        self.displayName = try container.decode(String.self, forKey: .displayName)
+        self.remainingFraction = try container.decodeIfPresent(Double.self, forKey: .remainingFraction)
+        self.resetDescription = try container.decodeIfPresent(String.self, forKey: .resetDescription)
+        self.disabled = try container.decode(Bool.self, forKey: .disabled)
+        self.resetTime = try container.decodeIfPresent(String.self, forKey: .resetTime)
+        self.isTimerStarted = try container.decodeIfPresent(Bool.self, forKey: .isTimerStarted)
+        self._parsedResetDate = self.resetTime.flatMap { AgyQuotaInfo.parseResetTime($0) }
     }
 
     public var parsedResetDate: Date? {
-        guard let resetTime = resetTime else { return nil }
-        return AgyQuotaInfo.parseResetTime(resetTime)
+        _parsedResetDate
     }
 
     public var isWeeklyBucket: Bool {
@@ -369,6 +392,9 @@ nonisolated public struct AgyQuotaInfo: Codable, Equatable, Hashable, Sendable {
     }()
 
     public static func parseResetTime(_ resetTime: String) -> Date? {
+        if let fast = parseRFC3339Fast(resetTime) {
+            return fast
+        }
         if let date = iso8601Formatter.date(from: resetTime) {
             return date
         }
@@ -382,6 +408,79 @@ nonisolated public struct AgyQuotaInfo: Codable, Equatable, Hashable, Sendable {
             return Date(timeIntervalSince1970: epoch)
         }
         return nil
+    }
+
+    private static func parseRFC3339Fast(_ raw: String) -> Date? {
+        raw.utf8.withContiguousStorageIfAvailable { bytes -> Date? in
+            let count = bytes.count
+            // Minimum: "YYYY-MM-DDTHH:MM:SSZ" (20 bytes)
+            guard count >= 20 else { return nil }
+            @inline(__always) func digit(_ i: Int) -> Int? {
+                let c = bytes[i]
+                guard c >= 0x30 && c <= 0x39 else { return nil }
+                return Int(c - 0x30)
+            }
+            @inline(__always) func digits2(_ i: Int) -> Int? {
+                guard let a = digit(i), let b = digit(i + 1) else { return nil }
+                return a * 10 + b
+            }
+            @inline(__always) func digits4(_ i: Int) -> Int? {
+                guard let a = digits2(i), let b = digits2(i + 2) else { return nil }
+                return a * 100 + b
+            }
+            guard bytes[4] == 0x2D, bytes[7] == 0x2D,
+                  (bytes[10] == 0x54 || bytes[10] == 0x74 || bytes[10] == 0x20),
+                  bytes[13] == 0x3A, bytes[16] == 0x3A,
+                  let year = digits4(0),
+                  let month = digits2(5), (1...12).contains(month),
+                  let day = digits2(8), (1...31).contains(day),
+                  let hour = digits2(11), (0...23).contains(hour),
+                  let minute = digits2(14), (0...59).contains(minute),
+                  let second = digits2(17), (0...60).contains(second) else {
+                return nil
+            }
+            var idx = 19
+            var frac = 0.0
+            if idx < count && bytes[idx] == 0x2E {
+                idx += 1
+                var scale = 0.1
+                var sawDigit = false
+                while idx < count, let d = digit(idx) {
+                    sawDigit = true
+                    frac += Double(d) * scale
+                    scale *= 0.1
+                    idx += 1
+                }
+                guard sawDigit else { return nil }
+            }
+            guard idx < count else { return nil }
+            let tzOffsetSeconds: Int
+            let tzByte = bytes[idx]
+            if tzByte == 0x5A || tzByte == 0x7A {
+                guard idx + 1 == count else { return nil }
+                tzOffsetSeconds = 0
+            } else if tzByte == 0x2B || tzByte == 0x2D {
+                let sign = tzByte == 0x2B ? 1 : -1
+                guard idx + 6 == count,
+                      bytes[idx + 3] == 0x3A,
+                      let tzH = digits2(idx + 1), (0...23).contains(tzH),
+                      let tzM = digits2(idx + 4), (0...59).contains(tzM) else {
+                    return nil
+                }
+                tzOffsetSeconds = sign * (tzH * 3600 + tzM * 60)
+            } else {
+                return nil
+            }
+            var t = tm()
+            t.tm_year = Int32(year - 1900)
+            t.tm_mon = Int32(month - 1)
+            t.tm_mday = Int32(day)
+            t.tm_hour = Int32(hour)
+            t.tm_min = Int32(minute)
+            t.tm_sec = Int32(second)
+            let epoch = timegm(&t) - tzOffsetSeconds
+            return Date(timeIntervalSince1970: TimeInterval(epoch) + frac)
+        } ?? nil
     }
 
     public func normalizedForCurrentTime(now: Date = Date()) -> AgyQuotaInfo {
@@ -422,6 +521,8 @@ nonisolated public struct AgyQuotaInfo: Codable, Equatable, Hashable, Sendable {
                 shortName = "Carbon"
             } else if lower.contains("argon") {
                 shortName = "Argon"
+            } else if lower.contains("helium") {
+                shortName = "Helium"
             } else if lower.contains("hydrogen") {
                 shortName = "Hydrogen"
             } else if lower.contains("gemini") {
@@ -776,6 +877,14 @@ nonisolated public struct ModelCostInfo: Identifiable, Codable, Hashable, Sendab
             ModelCostInfo(name: "Orchestrator (Neon)", inputPricePerMillion: 3.00, outputPricePerMillion: 15.00, cachedInputPricePerMillion: 0.15, tier: .high),
             ModelCostInfo(name: "Gemini Web Neon (Low)", inputPricePerMillion: 3.00, outputPricePerMillion: 15.00, cachedInputPricePerMillion: 0.15, tier: .low),
 
+            // Gemini 4 Helium: Google Gemini API / Vertex AI Standard tier pricing.
+            // Base rates: $1.50/M input, $7.50/M output (incl. thinking), $0.075/M cached input (GCP 1.10x: $1.65 / $8.25 / $0.0825).
+            ModelCostInfo(name: "Gemini 4 Helium (Minimal)", inputPricePerMillion: 1.50, outputPricePerMillion: 7.50, cachedInputPricePerMillion: 0.075, tier: .low),
+            ModelCostInfo(name: "Gemini 4 Helium (Low)", inputPricePerMillion: 1.50, outputPricePerMillion: 7.50, cachedInputPricePerMillion: 0.075, tier: .low),
+            ModelCostInfo(name: "Gemini 4 Helium (Medium)", inputPricePerMillion: 1.50, outputPricePerMillion: 7.50, cachedInputPricePerMillion: 0.075, tier: .medium),
+            ModelCostInfo(name: "Gemini 4 Helium (High)", inputPricePerMillion: 1.50, outputPricePerMillion: 7.50, cachedInputPricePerMillion: 0.075, tier: .high),
+            ModelCostInfo(name: "Gemini 4 Helium (XHigh)", inputPricePerMillion: 1.50, outputPricePerMillion: 7.50, cachedInputPricePerMillion: 0.075, tier: .high),
+
             // Gemini 4 Hydrogen: Google Gemini API Standard tier pricing.
             // Rates are per 1M tokens; cached input is implicit caching.
             ModelCostInfo(name: "Gemini 4 Hydrogen (Low)", inputPricePerMillion: 1.50, outputPricePerMillion: 7.50, cachedInputPricePerMillion: 0.075, tier: .low),
@@ -861,7 +970,7 @@ nonisolated public var defaultGeminiModel: ModelCostInfo {
 
 nonisolated public func canonicalModelDisplayName(from rawName: String) -> String {
     var name = rawName
-    for suffix in [" (XHigh)", " (Low)", " (Medium)", " (High)", " (Thinking)", " (current)"] {
+    for suffix in [" (XHigh)", " (Minimal)", " (Low)", " (Medium)", " (High)", " (Thinking)", " (current)"] {
         name = name.replacingOccurrences(of: suffix, with: "")
     }
     let lower = name.lowercased()
@@ -870,6 +979,8 @@ nonisolated public func canonicalModelDisplayName(from rawName: String) -> Strin
             return "Gemini Web Neon"
         }
         return "Gemini 4 Neon"
+    } else if lower.contains("helium") {
+        return "Gemini 4 Helium"
     } else if lower.contains("hydrogen") {
         return "Gemini 4 Hydrogen"
     } else if lower.contains("carbon") {
@@ -1230,19 +1341,46 @@ nonisolated public struct GeminiWebWindowQuota: Codable, Equatable, Hashable, Se
 
     /// Total GXU credit pool size, using the explicit server limit when available or inferring it from `remaining` and `percentUsed`.
     public var effectiveLimit: Double? {
+        effectiveLimit(fallbackLimit: nil)
+    }
+
+    /// Total GXU credit pool size, snapping within 2 GXU to a previously observed limit and falling back
+    /// to `fallbackLimit` when `percentUsed >= 99.9%` makes `remaining / remainingFraction` undefined.
+    public func effectiveLimit(fallbackLimit: Double?) -> Double? {
         if let limit, limit > 0 {
             return limit
         }
-        guard let remaining, remaining >= 0 else { return nil }
-        let remFrac = remainingFraction
-        guard remFrac > 0.001 else { return nil }
-        return (remaining / remFrac).rounded()
+        if let remaining, remaining >= 0 {
+            let remFrac = remainingFraction
+            if remFrac > 0.001 {
+                let inferred = (remaining / remFrac).rounded()
+                if let fallbackLimit, fallbackLimit > 0, abs(inferred - fallbackLimit) <= 2.0 {
+                    return fallbackLimit
+                }
+                return inferred
+            }
+        }
+        if let fallbackLimit, fallbackLimit > 0 {
+            return fallbackLimit
+        }
+        return nil
     }
 
     /// Estimated GXU credits consumed in this window (`effectiveLimit - remaining`).
     public var usedCredits: Double? {
-        guard let remaining, let total = effectiveLimit, total >= 0 else { return nil }
-        return max(0.0, total - remaining)
+        usedCredits(fallbackLimit: nil)
+    }
+
+    /// Estimated GXU credits consumed in this window (`effectiveLimit - remaining`), surviving 100% exhaustion via `fallbackLimit`.
+    public func usedCredits(fallbackLimit: Double?) -> Double? {
+        guard let total = effectiveLimit(fallbackLimit: fallbackLimit), total >= 0 else { return nil }
+        if let remaining {
+            return max(0.0, total - remaining)
+        }
+        if percentUsed >= 99.9 {
+            return total
+        }
+        return nil
     }
 
     /// Returns true if this window's start time (`resetsAt - windowDuration`) falls on the same calendar day as `now`.
@@ -1405,6 +1543,21 @@ nonisolated public enum GeminiWebCostProfile: String, Codable, CaseIterable, Ide
     }
 }
 
+nonisolated public struct GeminiWebDailyBucket: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public var id: String { periodKey }
+    public let periodKey: String
+    public let date: Date
+    public let credits: Double
+    public let estimatedCost: Double
+
+    public init(periodKey: String, date: Date, credits: Double, estimatedCost: Double) {
+        self.periodKey = periodKey
+        self.date = date
+        self.credits = credits
+        self.estimatedCost = estimatedCost
+    }
+}
+
 nonisolated public struct GeminiWebCostLedger: Codable, Equatable, Sendable {
     public var lastAccountKey: String?
     public var lastPoolKey: String?
@@ -1415,6 +1568,24 @@ nonisolated public struct GeminiWebCostLedger: Codable, Equatable, Sendable {
     public var dailyCreditsByDayKey: [String: Double]
     public var totalTrackedCredits: Double
     public var sampleCount: Int
+    public var lastKnownWeeklyLimit: Double?
+    public var lastKnownFiveHourLimit: Double?
+    public var sameDayFloorByDayKey: [String: Double]
+
+    private enum CodingKeys: String, CodingKey {
+        case lastAccountKey
+        case lastPoolKey
+        case lastRemainingCredits
+        case lastUsedCredits
+        case lastResetsAt
+        case lastSampledAt
+        case dailyCreditsByDayKey
+        case totalTrackedCredits
+        case sampleCount
+        case lastKnownWeeklyLimit
+        case lastKnownFiveHourLimit
+        case sameDayFloorByDayKey
+    }
 
     public init(
         lastAccountKey: String? = nil,
@@ -1425,7 +1596,10 @@ nonisolated public struct GeminiWebCostLedger: Codable, Equatable, Sendable {
         lastSampledAt: Date? = nil,
         dailyCreditsByDayKey: [String: Double] = [:],
         totalTrackedCredits: Double = 0.0,
-        sampleCount: Int = 0
+        sampleCount: Int = 0,
+        lastKnownWeeklyLimit: Double? = nil,
+        lastKnownFiveHourLimit: Double? = nil,
+        sameDayFloorByDayKey: [String: Double] = [:]
     ) {
         self.lastAccountKey = lastAccountKey
         self.lastPoolKey = lastPoolKey
@@ -1436,37 +1610,120 @@ nonisolated public struct GeminiWebCostLedger: Codable, Equatable, Sendable {
         self.dailyCreditsByDayKey = dailyCreditsByDayKey
         self.totalTrackedCredits = totalTrackedCredits
         self.sampleCount = sampleCount
+        self.lastKnownWeeklyLimit = lastKnownWeeklyLimit
+        self.lastKnownFiveHourLimit = lastKnownFiveHourLimit
+        self.sameDayFloorByDayKey = sameDayFloorByDayKey
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.lastAccountKey = try c.decodeIfPresent(String.self, forKey: .lastAccountKey)
+        self.lastPoolKey = try c.decodeIfPresent(String.self, forKey: .lastPoolKey)
+        self.lastRemainingCredits = try c.decodeIfPresent(Double.self, forKey: .lastRemainingCredits)
+        self.lastUsedCredits = try c.decodeIfPresent(Double.self, forKey: .lastUsedCredits)
+        self.lastResetsAt = try c.decodeIfPresent(Date.self, forKey: .lastResetsAt)
+        self.lastSampledAt = try c.decodeIfPresent(Date.self, forKey: .lastSampledAt)
+        self.dailyCreditsByDayKey = try c.decodeIfPresent([String: Double].self, forKey: .dailyCreditsByDayKey) ?? [:]
+        self.totalTrackedCredits = try c.decodeIfPresent(Double.self, forKey: .totalTrackedCredits) ?? 0.0
+        self.sampleCount = try c.decodeIfPresent(Int.self, forKey: .sampleCount) ?? 0
+        self.lastKnownWeeklyLimit = try c.decodeIfPresent(Double.self, forKey: .lastKnownWeeklyLimit)
+        self.lastKnownFiveHourLimit = try c.decodeIfPresent(Double.self, forKey: .lastKnownFiveHourLimit)
+        self.sameDayFloorByDayKey = try c.decodeIfPresent([String: Double].self, forKey: .sameDayFloorByDayKey) ?? [:]
     }
 
     public static let empty = GeminiWebCostLedger()
 
     /// Records a live `GeminiWebQuotaInfo` snapshot, computing the positive GXU credit burn since the previous observation.
     /// Prefers the 7-day (`GXU_WEEKLY`) pool for unbroken high-resolution accumulation and falls back to the 5-hour pool.
+    /// Guards against 100% exhaustion (via cached pool limits), pool capacity resizes, and mid-day 5h resets (via persisted same-day floor).
     /// Returns the newly recorded positive GXU credit delta (0 on initial anchor or account switch).
     @discardableResult
     public mutating func recordSnapshot(
         _ quota: GeminiWebQuotaInfo,
         at now: Date = Date(),
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        recordSameDayFloor: Bool = true
     ) -> Double {
         let normalized = quota.normalizedForCurrentTime(now: now)
-        let selected: (poolKey: String, window: GeminiWebWindowQuota)? = {
-            if let weekly = normalized.weekly, weekly.remaining != nil {
-                return ("weekly", weekly)
+        let prevWeeklyLimit = lastKnownWeeklyLimit
+        let prevFiveHourLimit = lastKnownFiveHourLimit
+        let prevAccountKey = lastAccountKey
+
+        let accountKey = normalized.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedAccount = (accountKey?.isEmpty == false) ? accountKey! : "default"
+
+        let sameAccountAsPrev = (prevAccountKey == nil || prevAccountKey == normalizedAccount)
+        let usablePrevWeeklyLimit = sameAccountAsPrev ? prevWeeklyLimit : nil
+        let usablePrevFiveHourLimit = sameAccountAsPrev ? prevFiveHourLimit : nil
+
+        // Refresh observed pool limits (preferring non-exhausted snapshots so inferred totals stay crisp)
+        if let weekly = normalized.weekly {
+            if let explicit = weekly.limit, explicit > 0 {
+                lastKnownWeeklyLimit = explicit
+            } else if weekly.percentUsed < 99.5, let inferred = weekly.effectiveLimit(fallbackLimit: usablePrevWeeklyLimit), inferred > 0 {
+                lastKnownWeeklyLimit = inferred
+            } else if lastKnownWeeklyLimit == nil, let fallback = usablePrevWeeklyLimit, fallback > 0 {
+                lastKnownWeeklyLimit = fallback
             }
-            if let fiveHour = normalized.fiveHour, fiveHour.remaining != nil {
-                return ("fiveHour", fiveHour)
+        }
+        if let fiveHour = normalized.fiveHour {
+            if let explicit = fiveHour.limit, explicit > 0 {
+                lastKnownFiveHourLimit = explicit
+            } else if fiveHour.percentUsed < 99.5, let inferred = fiveHour.effectiveLimit(fallbackLimit: usablePrevFiveHourLimit), inferred > 0 {
+                lastKnownFiveHourLimit = inferred
+            } else if lastKnownFiveHourLimit == nil, let fallback = usablePrevFiveHourLimit, fallback > 0 {
+                lastKnownFiveHourLimit = fallback
+            }
+        }
+
+        let todayKey = Self.dayKey(for: now, calendar: calendar)
+        if recordSameDayFloor && sameAccountAsPrev {
+            if let fiveHour = normalized.fiveHour,
+               fiveHour.startedToday(now: now, calendar: calendar),
+               let fhUsed = fiveHour.usedCredits(fallbackLimit: lastKnownFiveHourLimit),
+               fhUsed >= 0.5 {
+                sameDayFloorByDayKey[todayKey] = max(sameDayFloorByDayKey[todayKey] ?? 0.0, fhUsed)
+            }
+            if let weekly = normalized.weekly,
+               weekly.startedToday(now: now, calendar: calendar),
+               let wkUsed = weekly.usedCredits(fallbackLimit: lastKnownWeeklyLimit),
+               wkUsed >= 0.5 {
+                sameDayFloorByDayKey[todayKey] = max(sameDayFloorByDayKey[todayKey] ?? 0.0, wkUsed)
+            }
+            pruneOldDays(relativeTo: now, keepDays: 90, calendar: calendar)
+        }
+
+        let selected: (poolKey: String, window: GeminiWebWindowQuota, prevLimit: Double?, activeLimit: Double?)? = {
+            if let weekly = normalized.weekly,
+               (weekly.remaining != nil || (lastKnownWeeklyLimit ?? 0) > 0) {
+                return ("weekly", weekly, usablePrevWeeklyLimit, lastKnownWeeklyLimit)
+            }
+            if let fiveHour = normalized.fiveHour,
+               (fiveHour.remaining != nil || (lastKnownFiveHourLimit ?? 0) > 0) {
+                return ("fiveHour", fiveHour, usablePrevFiveHourLimit, lastKnownFiveHourLimit)
             }
             return nil
         }()
 
-        guard let selected, let currentRemaining = selected.window.remaining else {
+        guard let selected else {
             return 0.0
         }
 
-        let currentUsed = selected.window.usedCredits ?? 0.0
-        let accountKey = normalized.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let normalizedAccount = (accountKey?.isEmpty == false) ? accountKey! : "default"
+        let resolvedRemaining: Double? = {
+            if let rem = selected.window.remaining {
+                return rem
+            }
+            if let limit = selected.activeLimit, limit > 0 {
+                return max(0.0, limit * selected.window.remainingFraction)
+            }
+            return nil
+        }()
+
+        guard let currentRemaining = resolvedRemaining else {
+            return 0.0
+        }
+
+        let currentUsed = selected.window.usedCredits(fallbackLimit: selected.activeLimit) ?? 0.0
 
         defer {
             self.lastAccountKey = normalizedAccount
@@ -1480,7 +1737,7 @@ nonisolated public struct GeminiWebCostLedger: Codable, Equatable, Sendable {
 
         // Initial anchor, account switch, or pool switch: seed baseline without attributing prior multi-day carry-over to Today.
         guard let prevRemaining = lastRemainingCredits,
-              lastAccountKey == normalizedAccount,
+              prevAccountKey == normalizedAccount,
               lastPoolKey == selected.poolKey else {
             return 0.0
         }
@@ -1492,11 +1749,22 @@ nonisolated public struct GeminiWebCostLedger: Codable, Equatable, Sendable {
             return newReset.timeIntervalSince(prevReset) > 600.0
         }()
 
+        let limitResized: Bool = {
+            guard let prevLim = selected.prevLimit, let newLim = selected.activeLimit, prevLim > 0, newLim > 0 else {
+                return false
+            }
+            return abs(newLim - prevLim) > max(100.0, prevLim * 0.05)
+        }()
+
         let remainingJumpedUp = currentRemaining > prevRemaining + 1.0
         let rawDelta: Double
         if resetAdvanced || remainingJumpedUp {
             // Window rolled over: any burn already present in the new window is fresh spend.
             rawDelta = max(0.0, currentUsed)
+        } else if limitResized {
+            // Pool capacity changed (e.g. Google resized tier limit): compare used credits instead of remaining
+            // so a capacity drop never creates a phantom burn spike.
+            rawDelta = max(0.0, currentUsed - (lastUsedCredits ?? 0.0))
         } else {
             // Same window: exact remainingCredits delta avoids percentageUsed rounding jitter.
             rawDelta = max(0.0, prevRemaining - currentRemaining)
@@ -1506,11 +1774,31 @@ nonisolated public struct GeminiWebCostLedger: Codable, Equatable, Sendable {
             return 0.0
         }
 
-        let key = Self.dayKey(for: now, calendar: calendar)
-        dailyCreditsByDayKey[key, default: 0.0] += rawDelta
+        dailyCreditsByDayKey[todayKey, default: 0.0] += rawDelta
         totalTrackedCredits += rawDelta
         pruneOldDays(relativeTo: now, keepDays: 90, calendar: calendar)
         return rawDelta
+    }
+
+    public func effectiveCredits(forDayKey key: String) -> Double {
+        max(dailyCreditsByDayKey[key] ?? 0.0, sameDayFloorByDayKey[key] ?? 0.0)
+    }
+
+    public func effectiveTodayCredits(now: Date = Date(), calendar: Calendar = .current) -> Double {
+        let key = Self.dayKey(for: now, calendar: calendar)
+        return effectiveCredits(forDayKey: key)
+    }
+
+    public func effectiveCredits(forLastDays days: Int, now: Date = Date(), calendar: Calendar = .current) -> Double {
+        guard days > 0 else { return 0.0 }
+        var total = 0.0
+        for offset in 0..<days {
+            if let dayDate = calendar.date(byAdding: .day, value: -offset, to: now) {
+                let key = Self.dayKey(for: dayDate, calendar: calendar)
+                total += effectiveCredits(forDayKey: key)
+            }
+        }
+        return total
     }
 
     public func todayCredits(now: Date = Date(), calendar: Calendar = .current) -> Double {
@@ -1532,6 +1820,44 @@ nonisolated public struct GeminiWebCostLedger: Codable, Equatable, Sendable {
 
     public func last7DaysCredits(now: Date = Date(), calendar: Calendar = .current) -> Double {
         credits(forLastDays: 7, now: now, calendar: calendar)
+    }
+
+    public func dailyBuckets(
+        days: Int?,
+        sinceDate: Date? = nil,
+        dollarsPer1000Gxu: Double,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [GeminiWebDailyBucket] {
+        let todayStart = calendar.startOfDay(for: now)
+        let startDay: Date
+        if let days, days > 0 {
+            startDay = calendar.date(byAdding: .day, value: -(days - 1), to: todayStart) ?? todayStart
+        } else if let sinceDate {
+            let candidate = calendar.startOfDay(for: sinceDate)
+            startDay = min(candidate, todayStart)
+        } else {
+            let defaultStart = calendar.date(byAdding: .day, value: -6, to: todayStart) ?? todayStart
+            var allKeys = Set(dailyCreditsByDayKey.keys)
+            allKeys.formUnion(sameDayFloorByDayKey.keys)
+            if let minKey = allKeys.min(), let parsed = Self.date(fromDayKey: minKey, calendar: calendar) {
+                startDay = min(calendar.startOfDay(for: parsed), defaultStart)
+            } else {
+                startDay = defaultStart
+            }
+        }
+
+        var buckets: [GeminiWebDailyBucket] = []
+        var cursor = startDay
+        while cursor <= todayStart {
+            let key = Self.dayKey(for: cursor, calendar: calendar)
+            let credits = effectiveCredits(forDayKey: key)
+            let cost = Self.estimatedUSD(forCredits: credits, dollarsPer1000Gxu: dollarsPer1000Gxu)
+            buckets.append(GeminiWebDailyBucket(periodKey: key, date: cursor, credits: credits, estimatedCost: cost))
+            guard let next = calendar.date(byAdding: .day, value: 1, to: cursor) else { break }
+            cursor = next
+        }
+        return buckets
     }
 
     public static func estimatedUSD(forCredits credits: Double, dollarsPer1000Gxu: Double) -> Double {
@@ -1558,10 +1884,22 @@ nonisolated public struct GeminiWebCostLedger: Codable, Equatable, Sendable {
         return String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 1, comps.day ?? 1)
     }
 
+    public static func date(fromDayKey key: String, calendar: Calendar = .current) -> Date? {
+        let parts = key.split(separator: "-")
+        guard parts.count == 3,
+              let year = Int(parts[0]),
+              let month = Int(parts[1]),
+              let day = Int(parts[2]) else {
+            return nil
+        }
+        return calendar.date(from: DateComponents(year: year, month: month, day: day))
+    }
+
     private mutating func pruneOldDays(relativeTo now: Date, keepDays: Int, calendar: Calendar) {
         guard let cutoffDate = calendar.date(byAdding: .day, value: -keepDays, to: now) else { return }
         let cutoffKey = Self.dayKey(for: cutoffDate, calendar: calendar)
         dailyCreditsByDayKey = dailyCreditsByDayKey.filter { $0.key >= cutoffKey }
+        sameDayFloorByDayKey = sameDayFloorByDayKey.filter { $0.key >= cutoffKey }
     }
 }
 

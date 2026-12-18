@@ -20,7 +20,7 @@ nonisolated public enum AgyStatsService {
         let type: String?
     }
     
-    private struct DbGeneration: Codable, Sendable {
+    struct DbGeneration: Codable, Equatable, Sendable {
         let idx: Int
         let size: Int
         let timestamp: Date?
@@ -33,14 +33,14 @@ nonisolated public enum AgyStatsService {
         let hasProtobufMetadata: Bool
     }
     
-    private struct DbConversationData: Codable, Sendable {
+    struct DbConversationData: Codable, Equatable, Sendable {
         let conversationId: String
         let startTime: Date?
         let generations: [DbGeneration]
     }
     
     // In-memory + persistent disk caches for fast cold and warm refreshes
-    private struct ConversationCacheEntry: Codable, Sendable {
+    struct ConversationCacheEntry: Codable, Equatable, Sendable {
         let modificationDate: Date
         let fileSize: Int64
         let walModificationDate: Date?
@@ -52,11 +52,27 @@ nonisolated public enum AgyStatsService {
     private struct HistoryCacheEntry {
         let modificationDate: Date
         let fileSize: Int64
+        let inode: UInt64?
         let queries: [QueryEntry]
         let workspaces: [WorkspaceStats]
+        let workspaceMap: [String: (count: Int, lastActive: Date)]
         let lastQuery: Date?
     }
     
+    private struct LogFileMeta: Sendable {
+        let name: String
+        let path: String
+        let modDate: Date
+        let size: Int64
+    }
+
+    private struct DirectoryEntry: Sendable {
+        let url: URL
+        let name: String
+        let modDate: Date
+        let size: Int64
+    }
+
     private struct AuthCacheEntry {
         let fileCount: Int
         let newestName: String?
@@ -67,13 +83,13 @@ nonisolated public enum AgyStatsService {
         let transitions: [AuthTransition]
     }
     
-    private struct LogFileEntry: Codable, Sendable {
+    struct LogFileEntry: Codable, Equatable, Sendable {
         let modDate: Date
         let size: Int64
         let transitions: [AuthTransition]
     }
 
-    private struct GcpConsumerLogEntry: Codable, Sendable {
+    struct GcpConsumerLogEntry: Codable, Equatable, Sendable {
         let modDate: Date
         let size: Int64
         let consumerConvIds: [String]
@@ -99,7 +115,7 @@ nonisolated public enum AgyStatsService {
     private static var gcpConsumerLogCache: [String: GcpConsumerLogEntry] = [:]
     private static let gcpConsumerLogCacheLock = NSLock()
     
-    public struct ModelTransition: Codable, Sendable {
+    public struct ModelTransition: Codable, Equatable, Sendable {
         public let timestamp: Date
         public let modelName: String
         
@@ -109,7 +125,7 @@ nonisolated public enum AgyStatsService {
         }
     }
     
-    private struct ModelLogFileEntry: Codable, Sendable {
+    struct ModelLogFileEntry: Codable, Equatable, Sendable {
         let modDate: Date
         let size: Int64
         let transitions: [ModelTransition]
@@ -128,9 +144,65 @@ nonisolated public enum AgyStatsService {
     private static var modelLogFileCache: [String: ModelLogFileEntry] = [:]
     private static let modelLogFileCacheLock = NSLock()
 
-    // MARK: - Persistent Binary Disk Cache (Eliminates Multi-Second Cold Launches)
+    // Per-conversation aggregation cache for historical conversations guaranteed outside the rolling 7d window
+    private struct ConvAggDayEntry {
+        let dayKey: String
+        let monthKey: String
+        let startOfDay: Date
+        let startOfMonth: Date
+        var totalCost: Double = 0.0
+        var inputTokens: Int = 0
+        var outputTokens: Int = 0
+        var gcpCost: Double = 0.0
+        var gcpInputTokens: Int = 0
+        var gcpOutputTokens: Int = 0
+        var quotaCost: Double = 0.0
+        var quotaInputTokens: Int = 0
+        var quotaOutputTokens: Int = 0
+        var modelBreakdown: [String: Double] = [:]
+        var accountCostBreakdown: [String: Double] = [:]
+        var accountModelBreakdown: [String: [String: Double]] = [:]
+        var accountTokenBreakdown: [String: Int] = [:]
+        var gcpModelBreakdown: [String: Double] = [:]
+        var quotaModelBreakdown: [String: Double] = [:]
+    }
 
-    private struct PersistentParseCache: Codable {
+    private struct ConvAggCacheKey: Hashable {
+        let convId: String
+        let genCount: Int
+        let firstGenTs: Double?
+        let lastGenTs: Double?
+        let totalGenSize: Int
+        let isGcpOrigin: Bool
+        let isExplicitConsumer: Bool
+        let authFingerprint: Int
+        let settingsModel: String?
+        let resolvedGcpProject: String
+        let fallbackConsumerEmail: String
+    }
+
+    private struct ConvAggSummary {
+        let totalCost: Double
+        let gcpTotalCost: Double
+        let quotaTotalCost: Double
+        let modelDist: [String: Int]
+        let accountCostTotals: [String: Double]
+        let gcpSpendEntries: [GcpSpendEntry]
+        let consumerSpendEntries: [AccountSpendEntry]
+        let dayEntries: [ConvAggDayEntry]
+        let earliestGenDate: Date?
+        let latestGenDate: Date?
+    }
+
+    private static var convAggCache: [ConvAggCacheKey: ConvAggSummary] = [:]
+    private static let convAggCacheLock = NSLock()
+
+    private static var cleanModelNameCache: [String: String?] = [:]
+    private static let cleanModelNameCacheLock = NSLock()
+
+    // MARK: - Compact Binary Disk Cache v4 (Interned String Table, Zero-Plist Overhead)
+
+    struct PersistentParseCache: Codable, Equatable, Sendable {
         let schemaVersion: Int
         let conversations: [String: ConversationCacheEntry]
         let authLogs: [String: LogFileEntry]
@@ -138,7 +210,8 @@ nonisolated public enum AgyStatsService {
         let gcpConsumerLogs: [String: GcpConsumerLogEntry]
     }
 
-    private static let parseCacheSchemaVersion = 3
+    private static let parseCacheSchemaVersion = 4
+    private static let parseCacheBinaryMagic: UInt32 = 0x43594741 // "AGYC" little-endian
     private static let isRunningTests: Bool = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         || ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil
         || NSClassFromString("XCTestCase") != nil
@@ -154,7 +227,391 @@ nonisolated public enum AgyStatsService {
         }
         return cachesDir
             .appendingPathComponent("com.sameerbajaj.agy-usage-stats", isDirectory: true)
-            .appendingPathComponent("parse-cache-v\(parseCacheSchemaVersion).plist")
+            .appendingPathComponent("parse-cache-v\(parseCacheSchemaVersion).bin")
+    }
+
+    private static var legacyPlistCacheFileURL: URL? {
+        guard !isRunningTests else { return nil }
+        guard let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return cachesDir
+            .appendingPathComponent("com.sameerbajaj.agy-usage-stats", isDirectory: true)
+            .appendingPathComponent("parse-cache-v3.plist")
+    }
+
+    private struct BinaryCacheWriter {
+        var bytes: [UInt8] = []
+        var strings: [String] = []
+        var stringIndex: [String: UInt32] = [:]
+
+        mutating func intern(_ s: String) -> UInt32 {
+            if let existing = stringIndex[s] { return existing }
+            let idx = UInt32(strings.count)
+            strings.append(s)
+            stringIndex[s] = idx
+            return idx
+        }
+
+        mutating func writeUInt8(_ v: UInt8) { bytes.append(v) }
+        mutating func writeUInt32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { bytes.append(contentsOf: $0) }
+        }
+        mutating func writeInt64(_ v: Int64) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { bytes.append(contentsOf: $0) }
+        }
+        mutating func writeDouble(_ v: Double) {
+            var bits = v.bitPattern.littleEndian
+            withUnsafeBytes(of: &bits) { bytes.append(contentsOf: $0) }
+        }
+        mutating func writeStringRef(_ s: String) { writeUInt32(intern(s)) }
+        mutating func writeOptStringRef(_ s: String?) {
+            if let s { writeUInt32(intern(s) &+ 1) } else { writeUInt32(0) }
+        }
+        mutating func writeOptDate(_ d: Date?) {
+            if let d { writeUInt8(1); writeDouble(d.timeIntervalSince1970) } else { writeUInt8(0) }
+        }
+        mutating func writeOptInt(_ v: Int?) {
+            if let v { writeUInt8(1); writeInt64(Int64(v)) } else { writeUInt8(0) }
+        }
+        mutating func writeOptInt64(_ v: Int64?) {
+            if let v { writeUInt8(1); writeInt64(v) } else { writeUInt8(0) }
+        }
+    }
+
+    private struct BinaryCacheReader {
+        let base: UnsafeRawBufferPointer
+        var offset: Int = 0
+        var strings: [String] = []
+
+        mutating func readUInt8() -> UInt8? {
+            guard offset + 1 <= base.count else { return nil }
+            let v = base[offset]
+            offset += 1
+            return v
+        }
+        mutating func readUInt32() -> UInt32? {
+            guard offset + 4 <= base.count else { return nil }
+            var raw: UInt32 = 0
+            withUnsafeMutableBytes(of: &raw) { dst in
+                dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: base[offset..<(offset + 4)]))
+            }
+            offset += 4
+            return UInt32(littleEndian: raw)
+        }
+        mutating func readInt64() -> Int64? {
+            guard offset + 8 <= base.count else { return nil }
+            var raw: Int64 = 0
+            withUnsafeMutableBytes(of: &raw) { dst in
+                dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: base[offset..<(offset + 8)]))
+            }
+            offset += 8
+            return Int64(littleEndian: raw)
+        }
+        mutating func readDouble() -> Double? {
+            guard offset + 8 <= base.count else { return nil }
+            var raw: UInt64 = 0
+            withUnsafeMutableBytes(of: &raw) { dst in
+                dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: base[offset..<(offset + 8)]))
+            }
+            offset += 8
+            return Double(bitPattern: UInt64(littleEndian: raw))
+        }
+        mutating func readStringRef() -> String? {
+            guard let idx = readUInt32(), Int(idx) < strings.count else { return nil }
+            return strings[Int(idx)]
+        }
+        mutating func readOptStringRef() -> (ok: Bool, value: String?) {
+            guard let raw = readUInt32() else { return (false, nil) }
+            if raw == 0 { return (true, nil) }
+            let idx = Int(raw - 1)
+            guard idx < strings.count else { return (false, nil) }
+            return (true, strings[idx])
+        }
+        mutating func readOptDate() -> (ok: Bool, value: Date?) {
+            guard let flag = readUInt8() else { return (false, nil) }
+            if flag == 0 { return (true, nil) }
+            guard let t = readDouble() else { return (false, nil) }
+            return (true, Date(timeIntervalSince1970: t))
+        }
+        mutating func readOptInt() -> (ok: Bool, value: Int?) {
+            guard let flag = readUInt8() else { return (false, nil) }
+            if flag == 0 { return (true, nil) }
+            guard let v = readInt64() else { return (false, nil) }
+            return (true, Int(v))
+        }
+        mutating func readOptInt64() -> (ok: Bool, value: Int64?) {
+            guard let flag = readUInt8() else { return (false, nil) }
+            if flag == 0 { return (true, nil) }
+            guard let v = readInt64() else { return (false, nil) }
+            return (true, v)
+        }
+    }
+
+    static func encodeBinaryCache(_ cache: PersistentParseCache) -> Data {
+        var body = BinaryCacheWriter()
+        body.bytes.reserveCapacity(cache.conversations.count * 256 + 1024)
+
+        // 1. Conversations
+        body.writeUInt32(UInt32(cache.conversations.count))
+        for (path, entry) in cache.conversations {
+            body.writeStringRef(path)
+            body.writeDouble(entry.modificationDate.timeIntervalSince1970)
+            body.writeInt64(entry.fileSize)
+            body.writeOptDate(entry.walModificationDate)
+            body.writeOptInt64(entry.walFileSize)
+            body.writeStringRef(entry.conversationData.conversationId)
+            body.writeOptDate(entry.conversationData.startTime)
+            body.writeUInt32(UInt32(entry.conversationData.generations.count))
+            for g in entry.conversationData.generations {
+                body.writeInt64(Int64(g.idx))
+                body.writeInt64(Int64(g.size))
+                var flags: UInt8 = 0
+                if g.timestamp != nil { flags |= 1 << 0 }
+                if g.modelName != nil { flags |= 1 << 1 }
+                if g.inputTokens != nil { flags |= 1 << 2 }
+                if g.outputTokens != nil { flags |= 1 << 3 }
+                if g.cachedInputTokens != nil { flags |= 1 << 4 }
+                if g.isGcpOrigin { flags |= 1 << 5 }
+                if g.isExplicitConsumer { flags |= 1 << 6 }
+                if g.hasProtobufMetadata { flags |= 1 << 7 }
+                body.writeUInt8(flags)
+                if let ts = g.timestamp { body.writeDouble(ts.timeIntervalSince1970) }
+                if let mn = g.modelName { body.writeStringRef(mn) }
+                if let inp = g.inputTokens { body.writeInt64(Int64(inp)) }
+                if let out = g.outputTokens { body.writeInt64(Int64(out)) }
+                if let c = g.cachedInputTokens { body.writeInt64(Int64(c)) }
+            }
+            body.writeUInt32(UInt32(entry.toolCounts.count))
+            for (tool, count) in entry.toolCounts {
+                body.writeStringRef(tool)
+                body.writeInt64(Int64(count))
+            }
+        }
+
+        // 2. Auth logs
+        body.writeUInt32(UInt32(cache.authLogs.count))
+        for (path, entry) in cache.authLogs {
+            body.writeStringRef(path)
+            body.writeDouble(entry.modDate.timeIntervalSince1970)
+            body.writeInt64(entry.size)
+            body.writeUInt32(UInt32(entry.transitions.count))
+            for t in entry.transitions {
+                body.writeDouble(t.timestamp.timeIntervalSince1970)
+                body.writeUInt8(t.isGcp ? 1 : 0)
+                body.writeOptStringRef(t.email)
+                body.writeOptStringRef(t.gcpProject)
+            }
+        }
+
+        // 3. Model logs
+        body.writeUInt32(UInt32(cache.modelLogs.count))
+        for (path, entry) in cache.modelLogs {
+            body.writeStringRef(path)
+            body.writeDouble(entry.modDate.timeIntervalSince1970)
+            body.writeInt64(entry.size)
+            body.writeUInt32(UInt32(entry.transitions.count))
+            for t in entry.transitions {
+                body.writeDouble(t.timestamp.timeIntervalSince1970)
+                body.writeStringRef(t.modelName)
+            }
+        }
+
+        // 4. GCP consumer logs
+        body.writeUInt32(UInt32(cache.gcpConsumerLogs.count))
+        for (path, entry) in cache.gcpConsumerLogs {
+            body.writeStringRef(path)
+            body.writeDouble(entry.modDate.timeIntervalSince1970)
+            body.writeInt64(entry.size)
+            body.writeUInt32(UInt32(entry.consumerConvIds.count))
+            for cid in entry.consumerConvIds {
+                body.writeStringRef(cid)
+            }
+        }
+
+        // Build final buffer: [magic:4][version:4][stringCount:4][strings...][bodyBytes...]
+        var out = BinaryCacheWriter()
+        out.bytes.reserveCapacity(16 + body.strings.count * 24 + body.bytes.count)
+        out.writeUInt32(parseCacheBinaryMagic)
+        out.writeUInt32(UInt32(cache.schemaVersion))
+        out.writeUInt32(UInt32(body.strings.count))
+        for s in body.strings {
+            let utf8 = s.utf8
+            out.writeUInt32(UInt32(utf8.count))
+            out.bytes.append(contentsOf: utf8)
+        }
+        out.bytes.append(contentsOf: body.bytes)
+        return Data(out.bytes)
+    }
+
+    static func decodeBinaryCache(_ data: Data) -> PersistentParseCache? {
+        data.withUnsafeBytes { rawBuf -> PersistentParseCache? in
+            var r = BinaryCacheReader(base: rawBuf)
+            guard let magic = r.readUInt32(), magic == parseCacheBinaryMagic,
+                  let version = r.readUInt32(), Int(version) == parseCacheSchemaVersion,
+                  let strCount = r.readUInt32(), strCount <= 5_000_000 else {
+                return nil
+            }
+            var strings: [String] = []
+            strings.reserveCapacity(Int(strCount))
+            for _ in 0..<Int(strCount) {
+                guard let len = r.readUInt32(), r.offset + Int(len) <= rawBuf.count, let base = rawBuf.baseAddress else {
+                    return nil
+                }
+                let ptr = base.advanced(by: r.offset).assumingMemoryBound(to: UInt8.self)
+                let s = String(decoding: UnsafeBufferPointer(start: ptr, count: Int(len)), as: UTF8.self)
+                r.offset += Int(len)
+                strings.append(s)
+            }
+            r.strings = strings
+
+            // 1. Conversations
+            guard let convCount = r.readUInt32() else { return nil }
+            var conversations: [String: ConversationCacheEntry] = [:]
+            conversations.reserveCapacity(Int(convCount))
+            for _ in 0..<Int(convCount) {
+                guard let path = r.readStringRef(),
+                      let modEpoch = r.readDouble(),
+                      let fileSize = r.readInt64() else { return nil }
+                let walMod = r.readOptDate(); guard walMod.ok else { return nil }
+                let walSize = r.readOptInt64(); guard walSize.ok else { return nil }
+                guard let convId = r.readStringRef() else { return nil }
+                let startTime = r.readOptDate(); guard startTime.ok else { return nil }
+                guard let genCount = r.readUInt32() else { return nil }
+                var generations: [DbGeneration] = []
+                generations.reserveCapacity(Int(genCount))
+                for _ in 0..<Int(genCount) {
+                    guard let idx = r.readInt64(),
+                          let size = r.readInt64(),
+                          let flags = r.readUInt8() else { return nil }
+                    var ts: Date? = nil
+                    if (flags & (1 << 0)) != 0 {
+                        guard let t = r.readDouble() else { return nil }
+                        ts = Date(timeIntervalSince1970: t)
+                    }
+                    var modelName: String? = nil
+                    if (flags & (1 << 1)) != 0 {
+                        guard let m = r.readStringRef() else { return nil }
+                        modelName = m
+                    }
+                    var inp: Int? = nil
+                    if (flags & (1 << 2)) != 0 {
+                        guard let v = r.readInt64() else { return nil }
+                        inp = Int(v)
+                    }
+                    var out: Int? = nil
+                    if (flags & (1 << 3)) != 0 {
+                        guard let v = r.readInt64() else { return nil }
+                        out = Int(v)
+                    }
+                    var cached: Int? = nil
+                    if (flags & (1 << 4)) != 0 {
+                        guard let v = r.readInt64() else { return nil }
+                        cached = Int(v)
+                    }
+                    generations.append(DbGeneration(
+                        idx: Int(idx),
+                        size: Int(size),
+                        timestamp: ts,
+                        modelName: modelName,
+                        inputTokens: inp,
+                        outputTokens: out,
+                        cachedInputTokens: cached,
+                        isGcpOrigin: (flags & (1 << 5)) != 0,
+                        isExplicitConsumer: (flags & (1 << 6)) != 0,
+                        hasProtobufMetadata: (flags & (1 << 7)) != 0
+                    ))
+                }
+                guard let toolCount = r.readUInt32() else { return nil }
+                var tools: [String: Int] = [:]
+                tools.reserveCapacity(Int(toolCount))
+                for _ in 0..<Int(toolCount) {
+                    guard let tName = r.readStringRef(), let c = r.readInt64() else { return nil }
+                    tools[tName] = Int(c)
+                }
+                conversations[path] = ConversationCacheEntry(
+                    modificationDate: Date(timeIntervalSince1970: modEpoch),
+                    fileSize: fileSize,
+                    walModificationDate: walMod.value,
+                    walFileSize: walSize.value,
+                    conversationData: DbConversationData(conversationId: convId, startTime: startTime.value, generations: generations),
+                    toolCounts: tools
+                )
+            }
+
+            // 2. Auth logs
+            guard let authCount = r.readUInt32() else { return nil }
+            var authLogs: [String: LogFileEntry] = [:]
+            authLogs.reserveCapacity(Int(authCount))
+            for _ in 0..<Int(authCount) {
+                guard let path = r.readStringRef(),
+                      let modEpoch = r.readDouble(),
+                      let size = r.readInt64(),
+                      let tCount = r.readUInt32() else { return nil }
+                var transitions: [AuthTransition] = []
+                transitions.reserveCapacity(Int(tCount))
+                for _ in 0..<Int(tCount) {
+                    guard let tsEpoch = r.readDouble(),
+                          let isGcpFlag = r.readUInt8() else { return nil }
+                    let email = r.readOptStringRef(); guard email.ok else { return nil }
+                    let proj = r.readOptStringRef(); guard proj.ok else { return nil }
+                    transitions.append(AuthTransition(
+                        timestamp: Date(timeIntervalSince1970: tsEpoch),
+                        isGcp: isGcpFlag != 0,
+                        email: email.value,
+                        gcpProject: proj.value
+                    ))
+                }
+                authLogs[path] = LogFileEntry(modDate: Date(timeIntervalSince1970: modEpoch), size: size, transitions: transitions)
+            }
+
+            // 3. Model logs
+            guard let modelCount = r.readUInt32() else { return nil }
+            var modelLogs: [String: ModelLogFileEntry] = [:]
+            modelLogs.reserveCapacity(Int(modelCount))
+            for _ in 0..<Int(modelCount) {
+                guard let path = r.readStringRef(),
+                      let modEpoch = r.readDouble(),
+                      let size = r.readInt64(),
+                      let tCount = r.readUInt32() else { return nil }
+                var transitions: [ModelTransition] = []
+                transitions.reserveCapacity(Int(tCount))
+                for _ in 0..<Int(tCount) {
+                    guard let tsEpoch = r.readDouble(),
+                          let modelName = r.readStringRef() else { return nil }
+                    transitions.append(ModelTransition(timestamp: Date(timeIntervalSince1970: tsEpoch), modelName: modelName))
+                }
+                modelLogs[path] = ModelLogFileEntry(modDate: Date(timeIntervalSince1970: modEpoch), size: size, transitions: transitions)
+            }
+
+            // 4. GCP consumer logs
+            guard let gcpCount = r.readUInt32() else { return nil }
+            var gcpConsumerLogs: [String: GcpConsumerLogEntry] = [:]
+            gcpConsumerLogs.reserveCapacity(Int(gcpCount))
+            for _ in 0..<Int(gcpCount) {
+                guard let path = r.readStringRef(),
+                      let modEpoch = r.readDouble(),
+                      let size = r.readInt64(),
+                      let cidCount = r.readUInt32() else { return nil }
+                var cids: [String] = []
+                cids.reserveCapacity(Int(cidCount))
+                for _ in 0..<Int(cidCount) {
+                    guard let cid = r.readStringRef() else { return nil }
+                    cids.append(cid)
+                }
+                gcpConsumerLogs[path] = GcpConsumerLogEntry(modDate: Date(timeIntervalSince1970: modEpoch), size: size, consumerConvIds: cids)
+            }
+
+            return PersistentParseCache(
+                schemaVersion: Int(version),
+                conversations: conversations,
+                authLogs: authLogs,
+                modelLogs: modelLogs,
+                gcpConsumerLogs: gcpConsumerLogs
+            )
+        }
     }
 
     private static func ensureDiskCacheLoaded() {
@@ -168,8 +625,8 @@ nonisolated public enum AgyStatsService {
         diskCacheStateLock.unlock()
 
         guard let url = diskCacheFileURL,
-              let data = try? Data(contentsOf: url),
-              let decoded = try? PropertyListDecoder().decode(PersistentParseCache.self, from: data),
+              let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+              let decoded = decodeBinaryCache(data),
               decoded.schemaVersion == parseCacheSchemaVersion else {
             return
         }
@@ -209,7 +666,7 @@ nonisolated public enum AgyStatsService {
         diskCacheSaveScheduled = true
         diskCacheStateLock.unlock()
 
-        diskCacheQueue.asyncAfter(deadline: .now() + 0.5) {
+        diskCacheQueue.asyncAfter(deadline: .now() + 3.0) {
             diskCacheStateLock.lock()
             diskCacheSaveScheduled = false
             diskCacheStateLock.unlock()
@@ -238,12 +695,17 @@ nonisolated public enum AgyStatsService {
                 gcpConsumerLogs: gcpLogs
             )
 
-            let encoder = PropertyListEncoder()
-            encoder.outputFormat = .binary
-            guard let data = try? encoder.encode(payload) else { return }
+            let data = encodeBinaryCache(payload)
             let dir = url.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: url, options: [.atomic])
+            do {
+                try data.write(to: url, options: [.atomic])
+                if let legacy = legacyPlistCacheFileURL, FileManager.default.fileExists(atPath: legacy.path) {
+                    try? FileManager.default.removeItem(at: legacy)
+                }
+            } catch {
+                // Keep silent in production
+            }
         }
     }
     
@@ -283,6 +745,8 @@ nonisolated public enum AgyStatsService {
     private struct ConsumerEmailCacheEntry: Sendable {
         let expandedCliDir: String
         let oauthTokenModDate: Date
+        let oauthTokenSize: Int64
+        let fromOAuthToken: Bool
         let resolvedCliLogPath: String?
         let cliLogModDate: Date
         let cliLogSize: Int64
@@ -329,6 +793,14 @@ nonisolated public enum AgyStatsService {
         consumerEmailCacheLock.lock()
         consumerEmailCache.removeAll()
         consumerEmailCacheLock.unlock()
+
+        convAggCacheLock.lock()
+        convAggCache.removeAll()
+        convAggCacheLock.unlock()
+
+        cleanModelNameCacheLock.lock()
+        cleanModelNameCache.removeAll()
+        cleanModelNameCacheLock.unlock()
         
         AgyQuotaService.clearCache()
     }
@@ -404,24 +876,22 @@ nonisolated public enum AgyStatsService {
         return "\(NSHomeDirectory())/.gemini/antigravity-cli"
     }
     
-    public static func directoryContentSignature(atPath dirPath: String) -> DirectoryContentSignature {
+    private static func scanDirectory(atPath dirPath: String) -> (signature: DirectoryContentSignature, entries: [DirectoryEntry]) {
         let fm = FileManager.default
         let dirURL = URL(fileURLWithPath: dirPath, isDirectory: true)
-        
         guard let urls = try? fm.contentsOfDirectory(
             at: dirURL,
             includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else {
-            return DirectoryContentSignature(latestModDate: .distantPast, totalSize: 0, fileCount: 0)
+            return (DirectoryContentSignature(latestModDate: .distantPast, totalSize: 0, fileCount: 0), [])
         }
-        
+
         var maxModDate = Date.distantPast
         var totalSize: Int64 = 0
-        var dbFiles: [(url: URL, modDate: Date)] = []
-        var knownSizes: [String: Int64] = [:]
-        knownSizes.reserveCapacity(urls.count)
-        
+        var entries: [DirectoryEntry] = []
+        entries.reserveCapacity(urls.count)
+
         for url in urls {
             guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) else {
                 continue
@@ -432,37 +902,41 @@ nonisolated public enum AgyStatsService {
             }
             let size = Int64(values.fileSize ?? 0)
             totalSize += size
-            knownSizes[url.path] = size
-            
-            if url.pathExtension == "db" {
-                dbFiles.append((url: url, modDate: modDate))
-            }
+            entries.append(DirectoryEntry(url: url, name: url.lastPathComponent, modDate: modDate, size: size))
         }
-        
-        // Stat -wal only for the top 5 most recently modified .db files if any exist
-        if !dbFiles.isEmpty {
-            dbFiles.sort { $0.modDate > $1.modDate }
-            let top5 = dbFiles.prefix(5)
-            for dbFile in top5 {
-                let walPath = dbFile.url.path + "-wal"
-                if let walAttrs = try? fm.attributesOfItem(atPath: walPath) {
-                    if let walModDate = walAttrs[.modificationDate] as? Date, walModDate > maxModDate {
-                        maxModDate = walModDate
-                    }
-                    if let walSize = (walAttrs[.size] as? NSNumber)?.int64Value {
-                        if let oldSize = knownSizes[walPath] {
-                            if walSize > oldSize {
-                                totalSize += (walSize - oldSize)
-                            }
-                        } else {
-                            totalSize += walSize
-                        }
-                    }
-                }
-            }
+
+        return (DirectoryContentSignature(latestModDate: maxModDate, totalSize: totalSize, fileCount: urls.count), entries)
+    }
+
+    public static func directoryContentSignature(atPath dirPath: String) -> DirectoryContentSignature {
+        scanDirectory(atPath: dirPath).signature
+    }
+
+    private static func scanLogDir(atPath logDir: String) -> [LogFileMeta] {
+        let fm = FileManager.default
+        let dirURL = URL(fileURLWithPath: logDir, isDirectory: true)
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dirURL,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
         }
-        
-        return DirectoryContentSignature(latestModDate: maxModDate, totalSize: totalSize, fileCount: urls.count)
+        var logFiles: [LogFileMeta] = []
+        logFiles.reserveCapacity(urls.count)
+        for url in urls {
+            let name = url.lastPathComponent
+            guard name.hasPrefix("cli-") && name.hasSuffix(".log") else { continue }
+            let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            logFiles.append(LogFileMeta(
+                name: name,
+                path: url.path,
+                modDate: vals?.contentModificationDate ?? Date.distantPast,
+                size: Int64(vals?.fileSize ?? 0)
+            ))
+        }
+        logFiles.sort { $0.name < $1.name }
+        return logFiles
     }
     
     public static func loadStats(cliDir: String, gcpCliDir: String? = nil, existingQuota: AgyQuotaInfo? = nil) async -> (AgyUsageStats, AgySettings) {
@@ -488,7 +962,8 @@ nonisolated public enum AgyStatsService {
             
             let convDirAttrs = try? fm.attributesOfItem(atPath: conversationsDir)
             let convDirMod = convDirAttrs?[.modificationDate] as? Date ?? Date.distantPast
-            let convSig = directoryContentSignature(atPath: conversationsDir)
+            let convScan = scanDirectory(atPath: conversationsDir)
+            let convSig = convScan.signature
             
             let gcpHistAttrs = try? fm.attributesOfItem(atPath: gcpHistoryPath)
             let gcpHistMod = gcpHistAttrs?[.modificationDate] as? Date ?? Date.distantPast
@@ -496,7 +971,8 @@ nonisolated public enum AgyStatsService {
             
             let gcpConvDirAttrs = try? fm.attributesOfItem(atPath: gcpConversationsDir)
             let gcpConvDirMod = gcpConvDirAttrs?[.modificationDate] as? Date ?? Date.distantPast
-            let gcpConvSig = directoryContentSignature(atPath: gcpConversationsDir)
+            let gcpConvScan = scanDirectory(atPath: gcpConversationsDir)
+            let gcpConvSig = gcpConvScan.signature
             
             let settings = loadSettings(at: settingsPath)
             let activeConsumerEmail = resolveActiveConsumerEmail(cliDir: expandedDir)
@@ -538,65 +1014,91 @@ nonisolated public enum AgyStatsService {
             let tStart = ContinuousClock.now
             // Hydrate persistent disk parse cache once on cold launch (sub-15ms vs multi-second SQLite/log scan)
             ensureDiskCacheLoaded()
-            // Kick off quota fetch in background concurrently
+            // Kick off independent I/O stages in parallel
             async let quotaTask = AgyQuotaService.fetchQuota(expectedEmail: activeConsumerEmail)
-            
+            async let consumerDbTask = loadConversationsAndToolStats(
+                conversationsDir: conversationsDir,
+                preScannedEntries: convScan.entries
+            )
+            let hasDistinctGcpDir = expandedDir != resolvedGcpCliDir
+            async let gcpDbTask: ([String: DbConversationData], [ToolStat], Bool) = {
+                if hasDistinctGcpDir && !gcpConvScan.entries.isEmpty {
+                    return await loadConversationsAndToolStats(
+                        conversationsDir: gcpConversationsDir,
+                        isGcpOrigin: true,
+                        preScannedEntries: gcpConvScan.entries
+                    )
+                }
+                return ([:], [], false)
+            }()
+            async let transitionsTask: ([AuthTransition], Bool, [ModelTransition], Bool) = {
+                let scannedLogs = scanLogDir(atPath: logDir)
+                let (authT, authM) = loadAuthTransitionsWithMissFlag(logDir: logDir, defaultProject: settings.gcp?.project, preScannedLogs: scannedLogs)
+                let (modelT, modelM) = loadModelTransitionsWithMissFlag(logDir: logDir, preScannedLogs: scannedLogs)
+                return (authT, authM, modelT, modelM)
+            }()
+            async let historyTask = loadHistory(at: historyPath)
+            async let gcpHistoryTask: ([QueryEntry], [WorkspaceStats], Date?, Bool) = {
+                if hasDistinctGcpDir && FileManager.default.fileExists(atPath: gcpHistoryPath) {
+                    return loadHistory(at: gcpHistoryPath)
+                }
+                return ([], [], nil, false)
+            }()
+            async let gcpConsumerIdsTask = loadGcpBoxConsumerConvIdsWithMissFlag(gcpCliDir: resolvedGcpCliDir)
+
             // Load Settings & Auth Transitions
             let tokenAuth = loadActiveAuthMethod(cliDir: expandedDir)
             let currentIsGcp = !tokenAuth.explicitConsumer && (tokenAuth.isGcp || (settings.gcp?.project != nil && !(settings.gcp?.project?.isEmpty ?? true) && tokenAuth.email == nil))
-            let (authTransitions, authHadMiss) = loadAuthTransitionsWithMissFlag(logDir: logDir, defaultProject: settings.gcp?.project)
-            let (modelTransitions, modelHadMiss) = loadModelTransitionsWithMissFlag(logDir: logDir)
-            
+            let (authTransitions, authHadMiss, modelTransitions, modelHadMiss) = await transitionsTask
+
             let tHist = ContinuousClock.now
-            // Load History Lines
-            let (loadedQueries, workspaces, lastQuery, _) = loadHistory(at: historyPath)
-            
+            // Await History Lines
+            let (loadedQueries, workspaces, lastQuery, _) = await historyTask
+
             // Ingest GCP box history if available in ~/.agy-gcp-home
             let gcpAuth = loadActiveAuthMethod(cliDir: resolvedGcpCliDir)
             let resolvedGcpProject = gcpAuth.project ?? settings.gcp?.project ?? "clawdbot-485304"
-            let (gcpConsumerConvIds, gcpLogHadMiss) = loadGcpBoxConsumerConvIdsWithMissFlag(gcpCliDir: resolvedGcpCliDir)
-            
+            let (gcpConsumerConvIds, gcpLogHadMiss) = await gcpConsumerIdsTask
+            let (gcpLoaded, gcpWs, gcpLast, _) = await gcpHistoryTask
+
             var combinedLoadedQueries = loadedQueries
             var combinedWorkspaces = workspaces
             var combinedLastQuery = lastQuery
-            
-            if expandedDir != resolvedGcpCliDir && FileManager.default.fileExists(atPath: gcpHistoryPath) {
-                let (gcpLoaded, gcpWs, gcpLast, _) = loadHistory(at: gcpHistoryPath)
-                if !gcpLoaded.isEmpty {
-                    let gcpMapped = gcpLoaded.map { q -> QueryEntry in
-                        var copy = q
-                        let isConsumer = q.conversationId != nil && gcpConsumerConvIds.contains(q.conversationId!)
-                        if isConsumer {
-                            copy.isGcp = false
-                            copy.gcpProject = nil
-                            copy.accountEmail = activeConsumerEmail ?? "sameerbajaj24@gmail.com"
-                        } else {
-                            copy.isGcp = true
-                            copy.gcpProject = resolvedGcpProject
-                            copy.accountEmail = nil
-                        }
-                        if copy.modelName == nil {
-                            copy.modelName = "Gemini 4 Argon (High)"
-                        }
-                        return copy
+
+            if !gcpLoaded.isEmpty {
+                let gcpMapped = gcpLoaded.map { q -> QueryEntry in
+                    var copy = q
+                    let isConsumer = q.conversationId != nil && gcpConsumerConvIds.contains(q.conversationId!)
+                    if isConsumer {
+                        copy.isGcp = false
+                        copy.gcpProject = nil
+                        copy.accountEmail = activeConsumerEmail ?? "sameerbajaj24@gmail.com"
+                    } else {
+                        copy.isGcp = true
+                        copy.gcpProject = resolvedGcpProject
+                        copy.accountEmail = nil
                     }
-                    combinedLoadedQueries.append(contentsOf: gcpMapped)
-                    // Keep newest-first (descending) order consistent with loadHistory()
-                    combinedLoadedQueries.sort { $0.timestamp > $1.timestamp }
-                    if let gcpLast, combinedLastQuery == nil || gcpLast > combinedLastQuery! {
-                        combinedLastQuery = gcpLast
+                    if copy.modelName == nil {
+                        copy.modelName = "Gemini 4 Argon (High)"
                     }
-                    for ws in gcpWs {
-                        if let idx = combinedWorkspaces.firstIndex(where: { $0.path == ws.path }) {
-                            var existing = combinedWorkspaces[idx]
-                            existing.queryCount += ws.queryCount
-                            if ws.lastActiveAt > existing.lastActiveAt {
-                                existing.lastActiveAt = ws.lastActiveAt
-                            }
-                            combinedWorkspaces[idx] = existing
-                        } else {
-                            combinedWorkspaces.append(ws)
+                    return copy
+                }
+                combinedLoadedQueries.append(contentsOf: gcpMapped)
+                // Keep newest-first (descending) order consistent with loadHistory()
+                combinedLoadedQueries.sort { $0.timestamp > $1.timestamp }
+                if let gcpLast, combinedLastQuery == nil || gcpLast > combinedLastQuery! {
+                    combinedLastQuery = gcpLast
+                }
+                for ws in gcpWs {
+                    if let idx = combinedWorkspaces.firstIndex(where: { $0.path == ws.path }) {
+                        var existing = combinedWorkspaces[idx]
+                        existing.queryCount += ws.queryCount
+                        if ws.lastActiveAt > existing.lastActiveAt {
+                            existing.lastActiveAt = ws.lastActiveAt
                         }
+                        combinedWorkspaces[idx] = existing
+                    } else {
+                        combinedWorkspaces.append(ws)
                     }
                 }
             }
@@ -622,15 +1124,13 @@ nonisolated public enum AgyStatsService {
             }
             
             let tDb = ContinuousClock.now
-            // Load all SQLite conversation databases in a single bounded-concurrency pass
-            let (loadedDbConversations, loadedToolStats, consumerDbMiss) = await loadConversationsAndToolStats(conversationsDir: conversationsDir)
+            // Await SQLite conversation databases (loaded in parallel above)
+            let (loadedDbConversations, loadedToolStats, consumerDbMiss) = await consumerDbTask
             var allDbConversations = loadedDbConversations
             var toolStats = loadedToolStats
-            var gcpDbMiss = false
-            
-            if expandedDir != resolvedGcpCliDir && FileManager.default.fileExists(atPath: gcpConversationsDir) {
-                let (gcpDb, gcpTools, gcpMiss) = await loadConversationsAndToolStats(conversationsDir: gcpConversationsDir, isGcpOrigin: true)
-                gcpDbMiss = gcpMiss
+            let (gcpDb, gcpTools, gcpDbMiss) = await gcpDbTask
+
+            if !gcpDb.isEmpty || !gcpTools.isEmpty {
                 for (cid, conv) in gcpDb {
                     let isConsumer = gcpConsumerConvIds.contains(cid)
                     if isConsumer {
@@ -773,6 +1273,23 @@ nonisolated public enum AgyStatsService {
                 return initialDefaultAuthState
             }
             
+            // Pre-index generation timestamps per conversation for O(log G) query matching
+            var genTimestampsByConv: [String: (sorted: Bool, timestamps: [Double])] = [:]
+            genTimestampsByConv.reserveCapacity(allDbConversations.count)
+            for (cid, conv) in allDbConversations {
+                var tsArr: [Double] = []
+                tsArr.reserveCapacity(conv.generations.count)
+                var isSorted = true
+                var prev: Double = -.infinity
+                for g in conv.generations {
+                    let t = g.timestamp?.timeIntervalSince1970 ?? -.infinity
+                    if t < prev { isSorted = false }
+                    prev = t
+                    tsArr.append(t)
+                }
+                genTimestampsByConv[cid] = (isSorted, tsArr)
+            }
+
             // Load DB metadata and exact model names from SQLite for all available queries
             var queriesWithMeta: [QueryEntry] = []
             queriesWithMeta.reserveCapacity(queries.count)
@@ -804,7 +1321,6 @@ nonisolated public enum AgyStatsService {
                             endSec = min(endSec, convStarts[nextIdx])
                         }
                     }
-                    let end = Date(timeIntervalSince1970: endSec)
                     
                     // Accumulate primary conversation + subagent generations directly without intermediate array allocations
                     var turnCount = 0
@@ -813,16 +1329,38 @@ nonisolated public enum AgyStatsService {
                     var totalOutTokens = 0
                     var totalCachedTokens = 0
                     var lastTurnModel: String? = nil
-                    
-                    for gen in convData.generations {
-                        guard let gTs = gen.timestamp else { continue }
-                        if gTs >= start && gTs < end {
+
+                    let indexedTs = genTimestampsByConv[conversationId]
+                    var firstIdxAfterStart = 0
+                    if let indexedTs, indexedTs.sorted && !indexedTs.timestamps.isEmpty {
+                        let low = binarySearchLowerBound(indexedTs.timestamps, target: startSec)
+                        firstIdxAfterStart = low
+                        let count = convData.generations.count
+                        var i = low
+                        while i < count {
+                            let gTs = indexedTs.timestamps[i]
+                            if gTs >= endSec { break }
+                            let gen = convData.generations[i]
                             turnCount += 1
                             totalOutputBytes += gen.size
                             if let inp = gen.inputTokens { totalInTokens += inp }
                             if let out = gen.outputTokens { totalOutTokens += out }
                             if let c = gen.cachedInputTokens { totalCachedTokens += c }
                             if let m = gen.modelName { lastTurnModel = m }
+                            i += 1
+                        }
+                    } else {
+                        let end = Date(timeIntervalSince1970: endSec)
+                        for gen in convData.generations {
+                            guard let gTs = gen.timestamp else { continue }
+                            if gTs >= start && gTs < end {
+                                turnCount += 1
+                                totalOutputBytes += gen.size
+                                if let inp = gen.inputTokens { totalInTokens += inp }
+                                if let out = gen.outputTokens { totalOutTokens += out }
+                                if let c = gen.cachedInputTokens { totalCachedTokens += c }
+                                if let m = gen.modelName { lastTurnModel = m }
+                            }
                         }
                     }
                     
@@ -868,11 +1406,30 @@ nonisolated public enum AgyStatsService {
                             // Fallback: Use the latest model used prior to this query
                             var lastPriorModel: String? = nil
                             var firstPostModel: String? = nil
-                            for gen in convData.generations {
-                                guard let m = gen.modelName else { continue }
-                                if firstPostModel == nil { firstPostModel = m }
-                                if let gTs = gen.timestamp, gTs < start {
-                                    lastPriorModel = m
+                            if let indexedTs, indexedTs.sorted {
+                                var i = min(firstIdxAfterStart, convData.generations.count) - 1
+                                while i >= 0 {
+                                    if let m = convData.generations[i].modelName, indexedTs.timestamps[i] < startSec && indexedTs.timestamps[i].isFinite {
+                                        lastPriorModel = m
+                                        break
+                                    }
+                                    i -= 1
+                                }
+                                if lastPriorModel == nil {
+                                    for g in convData.generations {
+                                        if let m = g.modelName {
+                                            firstPostModel = m
+                                            break
+                                        }
+                                    }
+                                }
+                            } else {
+                                for gen in convData.generations {
+                                    guard let m = gen.modelName else { continue }
+                                    if firstPostModel == nil { firstPostModel = m }
+                                    if let gTs = gen.timestamp, gTs < start {
+                                        lastPriorModel = m
+                                    }
                                 }
                             }
                             if let lastPriorModel {
@@ -915,12 +1472,16 @@ nonisolated public enum AgyStatsService {
                     break
                 }
             }
+            #if DEBUG
             print("AgyStatsService: Queries today = \(queriesToday), this week = \(queriesThisWeek)")
+            #endif
             
             let tQuota = ContinuousClock.now
             // Await Quota Info (which ran concurrently in the background)
             let fetchedQuota = await quotaTask
+            #if DEBUG
             print("TIME: quotaInfo await = \(tQuota.duration(to: .now))")
+            #endif
             
             let previousCachedQuota = statsCacheLock.withLock { statsCache?.stats.quotaInfo }
             let safePreviousQuota: AgyQuotaInfo? = {
@@ -934,11 +1495,13 @@ nonisolated public enum AgyStatsService {
             }()
             let quotaInfo = fetchedQuota ?? existingQuota ?? safePreviousQuota
             
+            #if DEBUG
             if let quotaInfo = quotaInfo {
                 print("AgyStatsService: Resolved quota: plan = \(quotaInfo.plan ?? "nil"), email = \(quotaInfo.email ?? "nil"), groups count = \(quotaInfo.groups.count)")
             } else {
                 print("AgyStatsService: Resolved quota: NONE")
             }
+            #endif
             
             let tBuckets = ContinuousClock.now
             // Model distribution, cost calculations, and daily/monthly time buckets
@@ -981,20 +1544,26 @@ nonisolated public enum AgyStatsService {
             }
             
             var dateBucketCache: [Int: DateBucketInfo] = [:]
+            dateBucketCache.reserveCapacity(128)
             func getDateInfo(for date: Date) -> DateBucketInfo {
-                let hourKey = Int(floor(date.timeIntervalSince1970 / 3600.0))
-                if let cached = dateBucketCache[hourKey] {
+                var rawTime = time_t(floor(date.timeIntervalSince1970))
+                var localTm = tm()
+                localtime_r(&rawTime, &localTm)
+                let year = Int(localTm.tm_year) + 1900
+                let month = Int(localTm.tm_mon) + 1
+                let day = Int(localTm.tm_mday)
+                let ymdKey = year * 10_000 + month * 100 + day
+                if let cached = dateBucketCache[ymdKey] {
                     return cached
                 }
-                let dayKey = dayKeyFormatter.string(from: date)
+                let dayKey = String(format: "%04d-%02d-%02d", year, month, day)
+                let monthKey = String(format: "%04d-%02d", year, month)
                 let dayLabel = dayLabelFormatter.string(from: date)
                 let dayShortLabel = dayShortLabelFormatter.string(from: date)
                 let startOfDay = calendar.startOfDay(for: date)
-                let monthKey = monthKeyFormatter.string(from: date)
                 let monthLabel = monthLabelFormatter.string(from: date)
                 let monthShortLabel = monthShortLabelFormatter.string(from: date)
-                let monthComponents = calendar.dateComponents([.year, .month], from: date)
-                let startOfMonth = calendar.date(from: monthComponents) ?? date
+                let startOfMonth = calendar.date(from: DateComponents(year: year, month: month)) ?? date
                 let info = DateBucketInfo(
                     dayKey: dayKey,
                     dayLabel: dayLabel,
@@ -1005,7 +1574,7 @@ nonisolated public enum AgyStatsService {
                     monthShortLabel: monthShortLabel,
                     startOfMonth: startOfMonth
                 )
-                dateBucketCache[hourKey] = info
+                dateBucketCache[ymdKey] = info
                 return info
             }
             
@@ -1168,12 +1737,34 @@ nonisolated public enum AgyStatsService {
             var dailyBuckets: [String: MutableBucket] = [:]
             var monthlyBuckets: [String: MutableBucket] = [:]
             
-            // 2. Aggregate all actual LLM generations from all SQLite databases (ground truth for parent + subagents)
-            let allGenerations = allDbConversations.values.flatMap { $0.generations }
+            // 2. Determine which calendar days have SQLite generations without flattening all conversations
             var daysWithDbGens = Set<String>()
-            for gen in allGenerations {
-                if let gTs = gen.timestamp {
-                    daysWithDbGens.insert(getDateInfo(for: gTs).dayKey)
+            var earliestGenDate: Date? = nil
+            let fallbackConsumerEmail = activeConsumerEmail ?? quotaInfo?.email ?? "sameerbajaj24@gmail.com"
+            var authHasher = Hasher()
+            authHasher.combine(authTransitions.count)
+            authHasher.combine(currentIsGcp)
+            authHasher.combine(settings.gcp?.project)
+            authHasher.combine(quotaInfo?.email)
+            for t in authTransitions {
+                authHasher.combine(t.timestamp.timeIntervalSince1970)
+                authHasher.combine(t.isGcp)
+                authHasher.combine(t.email)
+                authHasher.combine(t.gcpProject)
+            }
+            let authFingerprint = authHasher.finalize()
+            let safeHistoricalCutoff = sevenDaysAgo.addingTimeInterval(-86_400)
+            let aggCacheSnapshot = convAggCacheLock.withLock { convAggCache }
+            var newAggEntries: [ConvAggCacheKey: ConvAggSummary] = [:]
+
+            for conv in allDbConversations.values {
+                for gen in conv.generations {
+                    if let gTs = gen.timestamp {
+                        daysWithDbGens.insert(getDateInfo(for: gTs).dayKey)
+                        if earliestGenDate == nil || gTs < earliestGenDate! {
+                            earliestGenDate = gTs
+                        }
+                    }
                 }
             }
             
@@ -1292,144 +1883,294 @@ nonisolated public enum AgyStatsService {
                 }
             }
             
-            for gen in allGenerations {
-                let genDate = gen.timestamp ?? startOfToday
-                
-                let defaultModelForDate: String
-                if genDate >= sep2026 {
-                    defaultModelForDate = gen.isGcpOrigin ? "Gemini 4 Argon (High)" : (settings.model ?? "Gemini 3.8 Flash (High)")
-                } else if genDate >= aug2026 {
-                    defaultModelForDate = "Gemini 3.7 Flash (High)"
-                } else {
-                    defaultModelForDate = "Gemini 3.6 Flash (High)"
+            // Helper to merge a cached historical conversation summary into global accumulators (bit-for-bit identical to raw loop)
+            for conv in allDbConversations.values {
+                let gens = conv.generations
+                guard !gens.isEmpty else { continue }
+                let firstGen = gens[0]
+                let lastGen = gens[gens.count - 1]
+                var totalGenSize = 0
+                var maxGenDate: Date = .distantPast
+                var minGenDate: Date = .distantFuture
+                for g in gens {
+                    totalGenSize += g.size
+                    let d = g.timestamp ?? startOfToday
+                    if d > maxGenDate { maxGenDate = d }
+                    if d < minGenDate { minGenDate = d }
                 }
-                
-                let rawName = gen.modelName ?? defaultModelForDate
-                let validName = enforceDateModelValidity(modelName: rawName, date: genDate, aug2026: aug2026, sep2026: sep2026)
-                let fallbackModel = genDate >= sep2026 ? sepFallbackModel : preSepFallbackModel
-                let model = resolveModel(name: validName, fallback: fallbackModel, at: genDate)
-                
-                let authState = authForDate(genDate)
-                let isGcp = !gen.isExplicitConsumer && (gen.isGcpOrigin || authState.isGcp)
-                let accName = isGcp ? (gen.isGcpOrigin ? "GCP (\(resolvedGcpProject))" : authState.accountDisplayName) : (authState.email ?? activeConsumerEmail ?? quotaInfo?.email ?? "sameerbajaj24@gmail.com")
-                let regionalMultiplier = isGcp ? Self.gcpRegionalMultiplier : 1.0
 
-                let pTokens = gen.inputTokens ?? 0
-                let cTokens = gen.cachedInputTokens ?? 0
-                let oTokens = gen.outputTokens ?? 0
-                
-                let baseCost: Double
-                let inTokens: Int
-                let outTokens: Int
-                
-                if pTokens > 0 || cTokens > 0 || oTokens > 0 {
-                    let promptCost = (Double(pTokens) / 1_000_000.0) * model.inputPricePerMillion
-                    let cachedCost = (Double(cTokens) / 1_000_000.0) * model.cachedInputPricePerMillion
-                    let outputCost = (Double(oTokens) / 1_000_000.0) * model.outputPricePerMillion
-                    baseCost = promptCost + cachedCost + outputCost
-                    inTokens = pTokens + cTokens
-                    outTokens = oTokens
-                } else if !gen.hasProtobufMetadata && gen.size > 0 {
-                    outTokens = max(80, gen.size / 4)
-                    inTokens = Int(model.tier.inputTokens * 0.35)
-                    baseCost = (Double(inTokens) / 1_000_000.0) * model.inputPricePerMillion + (Double(outTokens) / 1_000_000.0) * model.outputPricePerMillion
-                } else {
+                let isHistoricalOnly = (maxGenDate < safeHistoricalCutoff)
+                let aggKey: ConvAggCacheKey? = isHistoricalOnly ? ConvAggCacheKey(
+                    convId: conv.conversationId,
+                    genCount: gens.count,
+                    firstGenTs: firstGen.timestamp?.timeIntervalSince1970,
+                    lastGenTs: lastGen.timestamp?.timeIntervalSince1970,
+                    totalGenSize: totalGenSize,
+                    isGcpOrigin: firstGen.isGcpOrigin,
+                    isExplicitConsumer: firstGen.isExplicitConsumer,
+                    authFingerprint: authFingerprint,
+                    settingsModel: settings.model,
+                    resolvedGcpProject: resolvedGcpProject,
+                    fallbackConsumerEmail: fallbackConsumerEmail
+                ) : nil
+
+                if let aggKey, let cached = aggCacheSnapshot[aggKey] {
+                    totalCost += cached.totalCost
+                    gcpTotalCost += cached.gcpTotalCost
+                    quotaTotalCost += cached.quotaTotalCost
+                    for (m, c) in cached.modelDist { modelDist[m, default: 0] += c }
+                    for (acc, c) in cached.accountCostTotals { accountCostTotals[acc, default: 0.0] += c }
+                    if !cached.gcpSpendEntries.isEmpty { gcpSpendEntries.append(contentsOf: cached.gcpSpendEntries) }
+                    if !cached.consumerSpendEntries.isEmpty { consumerSpendEntries.append(contentsOf: cached.consumerSpendEntries) }
+                    for d in cached.dayEntries {
+                        let dInfo = getDateInfo(for: d.startOfDay)
+                        let dayBucket: MutableBucket
+                        if let existing = dailyBuckets[d.dayKey] {
+                            dayBucket = existing
+                        } else {
+                            let b = MutableBucket(periodKey: d.dayKey, label: dInfo.dayLabel, shortLabel: dInfo.dayShortLabel, date: d.startOfDay)
+                            dailyBuckets[d.dayKey] = b
+                            dayBucket = b
+                        }
+                        dayBucket.totalCost += d.totalCost
+                        dayBucket.inputTokens += d.inputTokens
+                        dayBucket.outputTokens += d.outputTokens
+                        dayBucket.gcpCost += d.gcpCost
+                        dayBucket.gcpInputTokens += d.gcpInputTokens
+                        dayBucket.gcpOutputTokens += d.gcpOutputTokens
+                        dayBucket.quotaCost += d.quotaCost
+                        dayBucket.quotaInputTokens += d.quotaInputTokens
+                        dayBucket.quotaOutputTokens += d.quotaOutputTokens
+                        for (m, c) in d.modelBreakdown { dayBucket.modelBreakdown[m, default: 0.0] += c }
+                        for (a, c) in d.accountCostBreakdown { dayBucket.accountCostBreakdown[a, default: 0.0] += c }
+                        for (a, mc) in d.accountModelBreakdown {
+                            for (m, c) in mc { dayBucket.accountModelBreakdown[a, default: [:]][m, default: 0.0] += c }
+                        }
+                        for (a, t) in d.accountTokenBreakdown { dayBucket.accountTokenBreakdown[a, default: 0] += t }
+                        for (m, c) in d.gcpModelBreakdown { dayBucket.gcpModelBreakdown[m, default: 0.0] += c }
+                        for (m, c) in d.quotaModelBreakdown { dayBucket.quotaModelBreakdown[m, default: 0.0] += c }
+
+                        let monthBucket: MutableBucket
+                        if let existing = monthlyBuckets[d.monthKey] {
+                            monthBucket = existing
+                        } else {
+                            let b = MutableBucket(periodKey: d.monthKey, label: dInfo.monthLabel, shortLabel: dInfo.monthShortLabel, date: d.startOfMonth)
+                            monthlyBuckets[d.monthKey] = b
+                            monthBucket = b
+                        }
+                        monthBucket.totalCost += d.totalCost
+                        monthBucket.inputTokens += d.inputTokens
+                        monthBucket.outputTokens += d.outputTokens
+                        monthBucket.gcpCost += d.gcpCost
+                        monthBucket.gcpInputTokens += d.gcpInputTokens
+                        monthBucket.gcpOutputTokens += d.gcpOutputTokens
+                        monthBucket.quotaCost += d.quotaCost
+                        monthBucket.quotaInputTokens += d.quotaInputTokens
+                        monthBucket.quotaOutputTokens += d.quotaOutputTokens
+                        for (m, c) in d.modelBreakdown { monthBucket.modelBreakdown[m, default: 0.0] += c }
+                        for (a, c) in d.accountCostBreakdown { monthBucket.accountCostBreakdown[a, default: 0.0] += c }
+                        for (m, c) in d.gcpModelBreakdown { monthBucket.gcpModelBreakdown[m, default: 0.0] += c }
+                        for (m, c) in d.quotaModelBreakdown { monthBucket.quotaModelBreakdown[m, default: 0.0] += c }
+                    }
                     continue
                 }
 
-                let cost = baseCost * regionalMultiplier
-                
-                totalCost += cost
-                accountCostTotals[accName, default: 0.0] += cost
-                if isGcp {
-                    gcpTotalCost += cost
-                    gcpSpendEntries.append(GcpSpendEntry(timestamp: genDate.timeIntervalSince1970, cost: cost))
-                } else {
-                    quotaTotalCost += cost
-                    consumerSpendEntries.append(AccountSpendEntry(email: accName.lowercased(), timestamp: genDate.timeIntervalSince1970, cost: cost, modelName: model.name))
-                }
-                
-                if genDate >= startOfToday {
-                    todayCost += cost
-                    accountTodayTotals[accName, default: 0.0] += cost
-                    if isGcp {
-                        gcpTodayCost += cost
+                // Compute uncached conversation aggregation
+                var cTotalCost = 0.0
+                var cGcpTotalCost = 0.0
+                var cQuotaTotalCost = 0.0
+                var cModelDist: [String: Int] = [:]
+                var cAccountCostTotals: [String: Double] = [:]
+                var cGcpSpendEntries: [GcpSpendEntry] = []
+                var cConsumerSpendEntries: [AccountSpendEntry] = []
+                var cDayMap: [String: ConvAggDayEntry] = [:]
+
+                for gen in gens {
+                    let genDate = gen.timestamp ?? startOfToday
+                    let defaultModelForDate: String
+                    if genDate >= sep2026 {
+                        defaultModelForDate = gen.isGcpOrigin ? "Gemini 4 Argon (High)" : (settings.model ?? "Gemini 3.8 Flash (High)")
+                    } else if genDate >= aug2026 {
+                        defaultModelForDate = "Gemini 3.7 Flash (High)"
                     } else {
-                        quotaTodayCost += cost
+                        defaultModelForDate = "Gemini 3.6 Flash (High)"
+                    }
+                    let rawName = gen.modelName ?? defaultModelForDate
+                    let validName = enforceDateModelValidity(modelName: rawName, date: genDate, aug2026: aug2026, sep2026: sep2026)
+                    let fallbackModel = genDate >= sep2026 ? sepFallbackModel : preSepFallbackModel
+                    let model = resolveModel(name: validName, fallback: fallbackModel, at: genDate)
+
+                    let authState = authForDate(genDate)
+                    let isGcp = !gen.isExplicitConsumer && (gen.isGcpOrigin || authState.isGcp)
+                    let accName = isGcp ? (gen.isGcpOrigin ? "GCP (\(resolvedGcpProject))" : authState.accountDisplayName) : (authState.email ?? fallbackConsumerEmail)
+                    let regionalMultiplier = isGcp ? Self.gcpRegionalMultiplier : 1.0
+
+                    let pTokens = gen.inputTokens ?? 0
+                    let cTokens = gen.cachedInputTokens ?? 0
+                    let oTokens = gen.outputTokens ?? 0
+                    let baseCost: Double
+                    let inTokens: Int
+                    let outTokens: Int
+
+                    if pTokens > 0 || cTokens > 0 || oTokens > 0 {
+                        let promptCost = (Double(pTokens) / 1_000_000.0) * model.inputPricePerMillion
+                        let cachedCost = (Double(cTokens) / 1_000_000.0) * model.cachedInputPricePerMillion
+                        let outputCost = (Double(oTokens) / 1_000_000.0) * model.outputPricePerMillion
+                        baseCost = promptCost + cachedCost + outputCost
+                        inTokens = pTokens + cTokens
+                        outTokens = oTokens
+                    } else if !gen.hasProtobufMetadata && gen.size > 0 {
+                        outTokens = max(80, gen.size / 4)
+                        inTokens = Int(model.tier.inputTokens * 0.35)
+                        baseCost = (Double(inTokens) / 1_000_000.0) * model.inputPricePerMillion + (Double(outTokens) / 1_000_000.0) * model.outputPricePerMillion
+                    } else {
+                        continue
+                    }
+
+                    let cost = baseCost * regionalMultiplier
+                    totalCost += cost
+                    accountCostTotals[accName, default: 0.0] += cost
+                    if isGcp {
+                        gcpTotalCost += cost
+                        let e = GcpSpendEntry(timestamp: genDate.timeIntervalSince1970, cost: cost)
+                        gcpSpendEntries.append(e)
+                        if aggKey != nil { cGcpTotalCost += cost; cGcpSpendEntries.append(e) }
+                    } else {
+                        quotaTotalCost += cost
+                        let e = AccountSpendEntry(email: accName.lowercased(), timestamp: genDate.timeIntervalSince1970, cost: cost, modelName: model.name)
+                        consumerSpendEntries.append(e)
+                        if aggKey != nil { cQuotaTotalCost += cost; cConsumerSpendEntries.append(e) }
+                    }
+
+                    if genDate >= startOfToday {
+                        todayCost += cost
+                        accountTodayTotals[accName, default: 0.0] += cost
+                        if isGcp { gcpTodayCost += cost } else { quotaTodayCost += cost }
+                    }
+                    if genDate >= sevenDaysAgo {
+                        weekCost += cost
+                        accountWeeklyTotals[accName, default: 0.0] += cost
+                        if isGcp { gcpWeekCost += cost } else { quotaWeekCost += cost }
+                    }
+                    modelDist[model.name, default: 0] += 1
+
+                    let dInfo = getDateInfo(for: genDate)
+                    let dayKey = dInfo.dayKey
+                    let dayBucket: MutableBucket
+                    if let existing = dailyBuckets[dayKey] {
+                        dayBucket = existing
+                    } else {
+                        let b = MutableBucket(periodKey: dayKey, label: dInfo.dayLabel, shortLabel: dInfo.dayShortLabel, date: dInfo.startOfDay)
+                        dailyBuckets[dayKey] = b
+                        dayBucket = b
+                    }
+                    dayBucket.totalCost += cost
+                    dayBucket.inputTokens += inTokens
+                    dayBucket.outputTokens += outTokens
+                    dayBucket.modelBreakdown[model.name, default: 0.0] += cost
+                    dayBucket.accountCostBreakdown[accName, default: 0.0] += cost
+                    dayBucket.accountModelBreakdown[accName, default: [:]][model.name, default: 0.0] += cost
+                    dayBucket.accountTokenBreakdown[accName, default: 0] += (inTokens + outTokens)
+                    if isGcp {
+                        dayBucket.gcpCost += cost
+                        dayBucket.gcpInputTokens += inTokens
+                        dayBucket.gcpOutputTokens += outTokens
+                        dayBucket.gcpModelBreakdown[model.name, default: 0.0] += cost
+                    } else {
+                        dayBucket.quotaCost += cost
+                        dayBucket.quotaInputTokens += inTokens
+                        dayBucket.quotaOutputTokens += outTokens
+                        dayBucket.quotaModelBreakdown[model.name, default: 0.0] += cost
+                    }
+
+                    let monthKey = dInfo.monthKey
+                    let monthBucket: MutableBucket
+                    if let existing = monthlyBuckets[monthKey] {
+                        monthBucket = existing
+                    } else {
+                        let b = MutableBucket(periodKey: monthKey, label: dInfo.monthLabel, shortLabel: dInfo.monthShortLabel, date: dInfo.startOfMonth)
+                        monthlyBuckets[monthKey] = b
+                        monthBucket = b
+                    }
+                    monthBucket.totalCost += cost
+                    monthBucket.inputTokens += inTokens
+                    monthBucket.outputTokens += outTokens
+                    monthBucket.modelBreakdown[model.name, default: 0.0] += cost
+                    monthBucket.accountCostBreakdown[accName, default: 0.0] += cost
+                    if isGcp {
+                        monthBucket.gcpCost += cost
+                        monthBucket.gcpInputTokens += inTokens
+                        monthBucket.gcpOutputTokens += outTokens
+                        monthBucket.gcpModelBreakdown[model.name, default: 0.0] += cost
+                    } else {
+                        monthBucket.quotaCost += cost
+                        monthBucket.quotaInputTokens += inTokens
+                        monthBucket.quotaOutputTokens += outTokens
+                        monthBucket.quotaModelBreakdown[model.name, default: 0.0] += cost
+                    }
+
+                    if aggKey != nil {
+                        cTotalCost += cost
+                        cModelDist[model.name, default: 0] += 1
+                        cAccountCostTotals[accName, default: 0.0] += cost
+                        var entry = cDayMap[dayKey] ?? ConvAggDayEntry(
+                            dayKey: dayKey,
+                            monthKey: monthKey,
+                            startOfDay: dInfo.startOfDay,
+                            startOfMonth: dInfo.startOfMonth
+                        )
+                        entry.totalCost += cost
+                        entry.inputTokens += inTokens
+                        entry.outputTokens += outTokens
+                        entry.modelBreakdown[model.name, default: 0.0] += cost
+                        entry.accountCostBreakdown[accName, default: 0.0] += cost
+                        entry.accountModelBreakdown[accName, default: [:]][model.name, default: 0.0] += cost
+                        entry.accountTokenBreakdown[accName, default: 0] += (inTokens + outTokens)
+                        if isGcp {
+                            entry.gcpCost += cost
+                            entry.gcpInputTokens += inTokens
+                            entry.gcpOutputTokens += outTokens
+                            entry.gcpModelBreakdown[model.name, default: 0.0] += cost
+                        } else {
+                            entry.quotaCost += cost
+                            entry.quotaInputTokens += inTokens
+                            entry.quotaOutputTokens += outTokens
+                            entry.quotaModelBreakdown[model.name, default: 0.0] += cost
+                        }
+                        cDayMap[dayKey] = entry
                     }
                 }
-                if genDate >= sevenDaysAgo {
-                    weekCost += cost
-                    accountWeeklyTotals[accName, default: 0.0] += cost
-                    if isGcp {
-                        gcpWeekCost += cost
-                    } else {
-                        quotaWeekCost += cost
+
+                if let aggKey {
+                    newAggEntries[aggKey] = ConvAggSummary(
+                        totalCost: cTotalCost,
+                        gcpTotalCost: cGcpTotalCost,
+                        quotaTotalCost: cQuotaTotalCost,
+                        modelDist: cModelDist,
+                        accountCostTotals: cAccountCostTotals,
+                        gcpSpendEntries: cGcpSpendEntries,
+                        consumerSpendEntries: cConsumerSpendEntries,
+                        dayEntries: Array(cDayMap.values),
+                        earliestGenDate: minGenDate == .distantFuture ? nil : minGenDate,
+                        latestGenDate: maxGenDate == .distantPast ? nil : maxGenDate
+                    )
+                }
+            }
+
+            if !newAggEntries.isEmpty {
+                convAggCacheLock.withLock {
+                    if convAggCache.count > 4096 {
+                        convAggCache.removeAll(keepingCapacity: true)
                     }
-                }
-                
-                modelDist[model.name, default: 0] += 1
-                
-                let dInfo = getDateInfo(for: genDate)
-                let dayKey = dInfo.dayKey
-                let dayBucket: MutableBucket
-                if let existing = dailyBuckets[dayKey] {
-                    dayBucket = existing
-                } else {
-                    let b = MutableBucket(periodKey: dayKey, label: dInfo.dayLabel, shortLabel: dInfo.dayShortLabel, date: dInfo.startOfDay)
-                    dailyBuckets[dayKey] = b
-                    dayBucket = b
-                }
-                dayBucket.totalCost += cost
-                dayBucket.inputTokens += inTokens
-                dayBucket.outputTokens += outTokens
-                dayBucket.modelBreakdown[model.name, default: 0.0] += cost
-                dayBucket.accountCostBreakdown[accName, default: 0.0] += cost
-                dayBucket.accountModelBreakdown[accName, default: [:]][model.name, default: 0.0] += cost
-                dayBucket.accountTokenBreakdown[accName, default: 0] += (inTokens + outTokens)
-                if isGcp {
-                    dayBucket.gcpCost += cost
-                    dayBucket.gcpInputTokens += inTokens
-                    dayBucket.gcpOutputTokens += outTokens
-                    dayBucket.gcpModelBreakdown[model.name, default: 0.0] += cost
-                } else {
-                    dayBucket.quotaCost += cost
-                    dayBucket.quotaInputTokens += inTokens
-                    dayBucket.quotaOutputTokens += outTokens
-                    dayBucket.quotaModelBreakdown[model.name, default: 0.0] += cost
-                }
-                
-                let monthKey = dInfo.monthKey
-                let monthBucket: MutableBucket
-                if let existing = monthlyBuckets[monthKey] {
-                    monthBucket = existing
-                } else {
-                    let b = MutableBucket(periodKey: monthKey, label: dInfo.monthLabel, shortLabel: dInfo.monthShortLabel, date: dInfo.startOfMonth)
-                    monthlyBuckets[monthKey] = b
-                    monthBucket = b
-                }
-                monthBucket.totalCost += cost
-                monthBucket.inputTokens += inTokens
-                monthBucket.outputTokens += outTokens
-                monthBucket.modelBreakdown[model.name, default: 0.0] += cost
-                monthBucket.accountCostBreakdown[accName, default: 0.0] += cost
-                if isGcp {
-                    monthBucket.gcpCost += cost
-                    monthBucket.gcpInputTokens += inTokens
-                    monthBucket.gcpOutputTokens += outTokens
-                    monthBucket.gcpModelBreakdown[model.name, default: 0.0] += cost
-                } else {
-                    monthBucket.quotaCost += cost
-                    monthBucket.quotaInputTokens += inTokens
-                    monthBucket.quotaOutputTokens += outTokens
-                    monthBucket.quotaModelBreakdown[model.name, default: 0.0] += cost
+                    for (k, v) in newAggEntries {
+                        convAggCache[k] = v
+                    }
                 }
             }
             
             // Fill in missing days from the earliest recorded date up to today so every calendar month has complete daily buckets
             let earliestQueryDate = queries.last?.timestamp ?? startOfToday
-            let earliestGenDate = allGenerations.compactMap({ $0.timestamp }).min() ?? startOfToday
-            let earliestDate = min(earliestQueryDate, earliestGenDate)
+            let earliestDate = min(earliestQueryDate, earliestGenDate ?? startOfToday)
             let earliestMonthComponents = calendar.dateComponents([.year, .month], from: earliestDate)
             let startOfEarliestMonth = calendar.date(from: earliestMonthComponents) ?? startOfToday
             let thirtyDaysAgo = calendar.date(byAdding: .day, value: -30, to: startOfToday) ?? startOfToday
@@ -1538,6 +2279,7 @@ nonisolated public enum AgyStatsService {
                 statsCache = newStatsCacheEntry
             }
             
+            #if DEBUG
             let dAuth = tStart.duration(to: tHist)
             let dHist = tHist.duration(to: tDb)
             let dDb = tDb.duration(to: tQueryStart)
@@ -1545,7 +2287,6 @@ nonisolated public enum AgyStatsService {
             let dQuota = tQuota.duration(to: tBuckets)
             let dBuckets = tBuckets.duration(to: .now)
             let dTotal = tStart.duration(to: .now)
-            
             let timingSummary = """
             --- LOAD STATS RUN ---
             Auth: \(dAuth)
@@ -1558,11 +2299,12 @@ nonisolated public enum AgyStatsService {
             
             """
             print(timingSummary)
+            #endif
             return (stats, settings)
         }.value
     }
     
-    public struct AuthTransition: Codable, Sendable {
+    public struct AuthTransition: Codable, Equatable, Sendable {
         public let timestamp: Date
         public let isGcp: Bool
         public let email: String?
@@ -2115,7 +2857,50 @@ nonisolated public enum AgyStatsService {
         let fm = FileManager.default
 
         let tokenPath = (expandedCliDir as NSString).appendingPathComponent("antigravity-oauth-token")
-        let oauthTokenModDate = (try? fm.attributesOfItem(atPath: tokenPath))?[.modificationDate] as? Date ?? Date.distantPast
+        let tokenAttrs = try? fm.attributesOfItem(atPath: tokenPath)
+        let oauthTokenModDate = tokenAttrs?[.modificationDate] as? Date ?? Date.distantPast
+        let oauthTokenSize = (tokenAttrs?[.size] as? NSNumber)?.int64Value ?? 0
+
+        // Fast-path: if cached email came from antigravity-oauth-token and token mtime/size are unchanged,
+        // skip all cli.log / logDir syscalls completely.
+        consumerEmailCacheLock.lock()
+        if let cached = consumerEmailCache[expandedCliDir],
+           cached.fromOAuthToken,
+           cached.oauthTokenModDate == oauthTokenModDate,
+           cached.oauthTokenSize == oauthTokenSize {
+            let cachedEmail = cached.email
+            consumerEmailCacheLock.unlock()
+            return cachedEmail
+        }
+        consumerEmailCacheLock.unlock()
+
+        // 1. Check antigravity-oauth-token JSON first
+        if oauthTokenSize > 0,
+           let data = try? Data(contentsOf: URL(fileURLWithPath: tokenPath)),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let authMethod = json["auth_method"] as? String,
+           authMethod == "consumer" {
+            let rawEmail = (json["id_token_email"] as? String) ?? (json["email"] as? String)
+            if let email = rawEmail.flatMap({ cleanExtractedEmail($0) }),
+               !email.isEmpty,
+               !AgyQuotaService.isSyntheticTestEmail(email) {
+                let entry = ConsumerEmailCacheEntry(
+                    expandedCliDir: expandedCliDir,
+                    oauthTokenModDate: oauthTokenModDate,
+                    oauthTokenSize: oauthTokenSize,
+                    fromOAuthToken: true,
+                    resolvedCliLogPath: nil,
+                    cliLogModDate: .distantPast,
+                    cliLogSize: 0,
+                    logDirModDate: .distantPast,
+                    email: email
+                )
+                consumerEmailCacheLock.lock()
+                consumerEmailCache[expandedCliDir] = entry
+                consumerEmailCacheLock.unlock()
+                return email
+            }
+        }
 
         let cliLogPath = (expandedCliDir as NSString).appendingPathComponent("cli.log")
         let cliLogExists = fm.fileExists(atPath: cliLogPath)
@@ -2129,7 +2914,9 @@ nonisolated public enum AgyStatsService {
 
         consumerEmailCacheLock.lock()
         if let cached = consumerEmailCache[expandedCliDir],
+           !cached.fromOAuthToken,
            cached.oauthTokenModDate == oauthTokenModDate,
+           cached.oauthTokenSize == oauthTokenSize,
            cached.resolvedCliLogPath == resolvedCliLogPath,
            cached.cliLogModDate == cliLogModDate,
            cached.cliLogSize == cliLogSize,
@@ -2144,6 +2931,8 @@ nonisolated public enum AgyStatsService {
             let entry = ConsumerEmailCacheEntry(
                 expandedCliDir: expandedCliDir,
                 oauthTokenModDate: oauthTokenModDate,
+                oauthTokenSize: oauthTokenSize,
+                fromOAuthToken: false,
                 resolvedCliLogPath: resolvedCliLogPath,
                 cliLogModDate: cliLogModDate,
                 cliLogSize: cliLogSize,
@@ -2156,25 +2945,13 @@ nonisolated public enum AgyStatsService {
             return email
         }
 
-        // 1. Check antigravity-oauth-token JSON first
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: tokenPath)),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let authMethod = json["auth_method"] as? String,
-           authMethod == "consumer" {
-            let rawEmail = (json["id_token_email"] as? String) ?? (json["email"] as? String)
-            if let email = rawEmail.flatMap({ cleanExtractedEmail($0) }),
-               !email.isEmpty,
-               !AgyQuotaService.isSyntheticTestEmail(email) {
-                return cacheAndReturn(email)
-            }
-        }
-
         // 2. Inspect <expandedCliDir>/cli.log and up to 3 newest cli-*.log files in <expandedCliDir>/log/
         // Pre-sort lexicographically descending and stat only the top 8 to avoid O(N) stat across 1,500+ logs.
         struct CandidateLogFile {
             let resolvedPath: String
             let fileName: String
             let modDate: Date
+            let size: Int64
             let rank: Int
         }
 
@@ -2187,6 +2964,7 @@ nonisolated public enum AgyStatsService {
                 resolvedPath: resolved,
                 fileName: (resolved as NSString).lastPathComponent,
                 modDate: cliLogModDate,
+                size: cliLogSize,
                 rank: 0
             ))
         }
@@ -2197,11 +2975,13 @@ nonisolated public enum AgyStatsService {
                 .sorted(by: >)
                 .prefix(8)
 
-            let logFilesWithMod: [(path: String, fileName: String, modDate: Date)] = topFilenames
+            let logFilesWithMod: [(path: String, fileName: String, modDate: Date, size: Int64)] = topFilenames
                 .map { file in
                     let fullPath = (logDir as NSString).appendingPathComponent(file)
-                    let mod = (try? fm.attributesOfItem(atPath: fullPath))?[.modificationDate] as? Date ?? Date.distantPast
-                    return (path: fullPath, fileName: file, modDate: mod)
+                    let attrs = try? fm.attributesOfItem(atPath: fullPath)
+                    let mod = attrs?[.modificationDate] as? Date ?? Date.distantPast
+                    let sz = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                    return (path: fullPath, fileName: file, modDate: mod, size: sz)
                 }
                 .sorted { lhs, rhs in
                     if lhs.modDate != rhs.modDate {
@@ -2217,6 +2997,7 @@ nonisolated public enum AgyStatsService {
                         resolvedPath: resolved,
                         fileName: entry.fileName,
                         modDate: entry.modDate,
+                        size: entry.size,
                         rank: candidates.count
                     ))
                 }
@@ -2238,7 +3019,13 @@ nonisolated public enum AgyStatsService {
 
         var matches: [ConsumerMatch] = []
         for candidate in candidates {
-            guard let logText = readHeadAndTailText(atPath: candidate.resolvedPath, headBytes: 32_768, tailBytes: 262_144) else { continue }
+            guard let matchedLines = extractMatchingLogLines(
+                atPath: candidate.resolvedPath,
+                fileSize: candidate.size,
+                needles: authPrimaryNeedles,
+                includeContextLinesAfterMatch: 0
+            ), !matchedLines.isEmpty else { continue }
+            let logText = matchedLines.joined(separator: "\n")
             let year = extractLogYear(fileName: candidate.fileName, fallbackDate: candidate.modDate, calendar: calendar)
             let events = parseAuthEvents(
                 in: logText,
@@ -2281,7 +3068,11 @@ nonisolated public enum AgyStatsService {
         return loadAuthTransitionsWithMissFlag(logDir: logDir, defaultProject: defaultProject).transitions
     }
 
-    private static func loadAuthTransitionsWithMissFlag(logDir: String, defaultProject: String? = nil) -> (transitions: [AuthTransition], hadMiss: Bool) {
+    private static func loadAuthTransitionsWithMissFlag(
+        logDir: String,
+        defaultProject: String? = nil,
+        preScannedLogs: [LogFileMeta]? = nil
+    ) -> (transitions: [AuthTransition], hadMiss: Bool) {
         let historicalTransitions: [AuthTransition] = [
             AuthTransition(timestamp: Date.distantPast, isGcp: false, email: "sameerbajaj24@gmail.com", gcpProject: nil),
             AuthTransition(timestamp: Date(timeIntervalSince1970: 1788408335), isGcp: true, email: "sameerbajaj24@gmail.com", gcpProject: defaultProject ?? "clawdbot-485304"),
@@ -2290,37 +3081,8 @@ nonisolated public enum AgyStatsService {
             AuthTransition(timestamp: Date(timeIntervalSince1970: 1789527897), isGcp: false, email: "sameerbajaj24@gmail.com", gcpProject: nil)
         ]
 
-        let fm = FileManager.default
-        let dirURL = URL(fileURLWithPath: logDir, isDirectory: true)
-        guard let urls = try? fm.contentsOfDirectory(
-            at: dirURL,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return (historicalTransitions, false)
-        }
-        
-        struct LogFileMeta {
-            let name: String
-            let path: String
-            let modDate: Date
-            let size: Int64
-        }
-        var logFiles: [LogFileMeta] = []
-        logFiles.reserveCapacity(urls.count)
-        for url in urls {
-            let name = url.lastPathComponent
-            guard name.hasPrefix("cli-") && name.hasSuffix(".log") else { continue }
-            let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-            logFiles.append(LogFileMeta(
-                name: name,
-                path: url.path,
-                modDate: vals?.contentModificationDate ?? Date.distantPast,
-                size: Int64(vals?.fileSize ?? 0)
-            ))
-        }
+        let logFiles = preScannedLogs ?? scanLogDir(atPath: logDir)
         guard !logFiles.isEmpty else { return (historicalTransitions, false) }
-        logFiles.sort { $0.name < $1.name }
         let newest = logFiles.last!
         
         let now = Date()
@@ -2451,38 +3213,12 @@ nonisolated public enum AgyStatsService {
         return loadModelTransitionsWithMissFlag(logDir: logDir).transitions
     }
 
-    private static func loadModelTransitionsWithMissFlag(logDir: String) -> (transitions: [ModelTransition], hadMiss: Bool) {
-        let fm = FileManager.default
-        let dirURL = URL(fileURLWithPath: logDir, isDirectory: true)
-        guard let urls = try? fm.contentsOfDirectory(
-            at: dirURL,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return ([], false)
-        }
-        
-        struct LogFileMeta {
-            let name: String
-            let path: String
-            let modDate: Date
-            let size: Int64
-        }
-        var logFiles: [LogFileMeta] = []
-        logFiles.reserveCapacity(urls.count)
-        for url in urls {
-            let name = url.lastPathComponent
-            guard name.hasPrefix("cli-") && name.hasSuffix(".log") else { continue }
-            let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-            logFiles.append(LogFileMeta(
-                name: name,
-                path: url.path,
-                modDate: vals?.contentModificationDate ?? Date.distantPast,
-                size: Int64(vals?.fileSize ?? 0)
-            ))
-        }
+    private static func loadModelTransitionsWithMissFlag(
+        logDir: String,
+        preScannedLogs: [LogFileMeta]? = nil
+    ) -> (transitions: [ModelTransition], hadMiss: Bool) {
+        let logFiles = preScannedLogs ?? scanLogDir(atPath: logDir)
         guard !logFiles.isEmpty else { return ([], false) }
-        logFiles.sort { $0.name < $1.name }
         let newest = logFiles.last!
         
         let now = Date()
@@ -2755,6 +3491,15 @@ nonisolated public enum AgyStatsService {
 
     private static let uuidRegex = try? NSRegularExpression(pattern: "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
+    private static let gcpConsumerNeedles: [[UInt8]] = [
+        Array("authMethod=consumer".utf8),
+        Array("daily-cloudcode-pa.googleapis.com".utf8)
+    ]
+    private static let gcpAuthNeedles: [[UInt8]] = [
+        Array("authMethod=gcp".utf8),
+        Array("aiplatform".utf8)
+    ]
+
     private static func loadGcpBoxConsumerConvIdsWithMissFlag(gcpCliDir: String) -> (Set<String>, Bool) {
         let logDir = (gcpCliDir as NSString).appendingPathComponent("log")
         let fm = FileManager.default
@@ -2789,10 +3534,13 @@ nonisolated public enum AgyStatsService {
 
             hadMiss = true
             var fileConvIds: [String] = []
-            if let text = try? String(contentsOfFile: fullPath, encoding: .utf8) ?? String(contentsOfFile: fullPath, encoding: .ascii) {
-                let isConsumer = text.contains("authMethod=consumer") || text.contains("daily-cloudcode-pa.googleapis.com")
-                let isGcp = text.contains("authMethod=gcp") || text.contains("aiplatform")
-                if isConsumer && !isGcp, let regex = uuidRegex {
+            if let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) {
+                let matchesConsumerAndNotGcp = data.withUnsafeBytes { rawBuf -> Bool in
+                    containsAnyNeedle(rawBuf, needles: gcpConsumerNeedles) && !containsAnyNeedle(rawBuf, needles: gcpAuthNeedles)
+                }
+                if matchesConsumerAndNotGcp,
+                   let regex = uuidRegex,
+                   let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) {
                     var seen = Set<String>()
                     let range = NSRange(text.startIndex..., in: text)
                     let matches = regex.matches(in: text, range: range)
@@ -2825,16 +3573,89 @@ nonisolated public enum AgyStatsService {
         let attrs = try? fm.attributesOfItem(atPath: path)
         let modDate = attrs?[.modificationDate] as? Date ?? Date.distantPast
         let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let inode = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value
         
-        historyCacheLock.lock()
-        if let cached = historyCache[path],
-           cached.modificationDate == modDate,
-           cached.fileSize == fileSize {
-            let res = (cached.queries, cached.workspaces, cached.lastQuery, true)
-            historyCacheLock.unlock()
-            return res
+        let cachedEntry: HistoryCacheEntry? = historyCacheLock.withLock { historyCache[path] }
+        if let cached = cachedEntry {
+            if cached.modificationDate == modDate && cached.fileSize == fileSize {
+                return (cached.queries, cached.workspaces, cached.lastQuery, true)
+            }
+            // Fast incremental tail append when inode matches and file grew
+            if fileSize > cached.fileSize,
+               cached.fileSize > 0,
+               inode != nil && inode == cached.inode,
+               let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) {
+                defer { try? handle.close() }
+                if (try? handle.seek(toOffset: UInt64(cached.fileSize))) != nil {
+                    let tailData = handle.readDataToEndOfFile()
+                    if !tailData.isEmpty {
+                        var newEntries: [QueryEntry] = []
+                        var wsMap = cached.workspaceMap
+                        let decoder = JSONDecoder()
+                        var lineStart = tailData.startIndex
+                        let end = tailData.endIndex
+                        var allNewerOrEqual = true
+                        let currentNewest = cached.lastQuery ?? .distantPast
+                        var prevTs: Date = currentNewest
+
+                        while lineStart < end {
+                            let lineEnd = tailData[lineStart..<end].firstIndex(of: 0x0A) ?? end
+                            var sliceStart = lineStart
+                            var sliceEnd = lineEnd
+                            while sliceStart < sliceEnd && (tailData[sliceStart] == 0x20 || tailData[sliceStart] == 0x09 || tailData[sliceStart] == 0x0D) {
+                                sliceStart += 1
+                            }
+                            while sliceEnd > sliceStart && (tailData[sliceEnd - 1] == 0x20 || tailData[sliceEnd - 1] == 0x09 || tailData[sliceEnd - 1] == 0x0D) {
+                                sliceEnd -= 1
+                            }
+                            if sliceStart < sliceEnd,
+                               let raw = try? decoder.decode(HistoryLine.self, from: tailData[sliceStart..<sliceEnd]) {
+                                let date = Date(timeIntervalSince1970: TimeInterval(raw.timestamp) / 1000.0)
+                                if date < prevTs { allNewerOrEqual = false }
+                                prevTs = date
+                                newEntries.append(QueryEntry(
+                                    display: raw.display,
+                                    timestamp: date,
+                                    workspace: raw.workspace,
+                                    conversationId: raw.conversationId,
+                                    type: raw.type
+                                ))
+                                let current = wsMap[raw.workspace] ?? (count: 0, lastActive: date)
+                                wsMap[raw.workspace] = (count: current.count + 1, lastActive: max(current.lastActive, date))
+                            }
+                            lineStart = lineEnd < end ? tailData.index(after: lineEnd) : end
+                        }
+
+                        var mergedQueries: [QueryEntry]
+                        if newEntries.isEmpty {
+                            mergedQueries = cached.queries
+                        } else if allNewerOrEqual {
+                            mergedQueries = newEntries.reversed()
+                            mergedQueries.append(contentsOf: cached.queries)
+                        } else {
+                            mergedQueries = cached.queries
+                            mergedQueries.append(contentsOf: newEntries)
+                            mergedQueries.sort { $0.timestamp > $1.timestamp }
+                        }
+                        let mergedWorkspaces = newEntries.isEmpty
+                            ? cached.workspaces
+                            : wsMap.map { WorkspaceStats(path: $0.key, queryCount: $0.value.count, lastActiveAt: $0.value.lastActive) }.sorted { $0.queryCount > $1.queryCount }
+                        let lastQuery = mergedQueries.first?.timestamp
+                        let updated = HistoryCacheEntry(
+                            modificationDate: modDate,
+                            fileSize: fileSize,
+                            inode: inode,
+                            queries: mergedQueries,
+                            workspaces: mergedWorkspaces,
+                            workspaceMap: wsMap,
+                            lastQuery: lastQuery
+                        )
+                        historyCacheLock.withLock { historyCache[path] = updated }
+                        return (mergedQueries, mergedWorkspaces, lastQuery, true)
+                    }
+                }
+            }
         }
-        historyCacheLock.unlock()
         
         guard let rawData = try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe]) else {
             return ([], [], nil, false)
@@ -2890,15 +3711,17 @@ nonisolated public enum AgyStatsService {
             WorkspaceStats(path: path, queryCount: info.count, lastActiveAt: info.lastActive)
         }.sorted { $0.queryCount > $1.queryCount }
         
-        historyCacheLock.lock()
-        historyCache[path] = HistoryCacheEntry(
-            modificationDate: modDate,
-            fileSize: fileSize,
-            queries: queries,
-            workspaces: workspaces,
-            lastQuery: lastQuery
-        )
-        historyCacheLock.unlock()
+        historyCacheLock.withLock {
+            historyCache[path] = HistoryCacheEntry(
+                modificationDate: modDate,
+                fileSize: fileSize,
+                inode: inode,
+                queries: queries,
+                workspaces: workspaces,
+                workspaceMap: workspaceMap,
+                lastQuery: lastQuery
+            )
+        }
         
         return (queries, workspaces, lastQuery, false)
     }
@@ -3232,13 +4055,20 @@ nonisolated public enum AgyStatsService {
         case 1534: return "Gemini 4 Neon (Low)"
         case 1535: return "Gemini 4 Neon (XHigh)"
         case 1537: return "Orchestrator (Neon)"
+        // Gemini 4 Helium
+        case 1556: return "Gemini 4 Helium (High)"
+        case 1557: return "Gemini 4 Helium (Medium)"
+        case 1558: return "Gemini 4 Helium (Low)"
+        case 1559: return "Gemini 4 Helium (XHigh)"
         // Gemini 4 Hydrogen
         case 1525, 1461, 1462: return "Gemini 4 Hydrogen (High)"
         case 1526: return "Gemini 4 Hydrogen (Medium)"
         case 1527: return "Gemini 4 Hydrogen (Low)"
         case 1528: return "Gemini 4 Hydrogen (XHigh)"
         // Gemini 4 Carbon
-        case 1437, 1670: return "Gemini 4 Carbon (High)"
+        case 1427, 1437, 1670: return "Gemini 4 Carbon (High)"
+        case 1438: return "Gemini 4 Carbon (Low)"
+        case 1667: return "Orchestrator (Carbon)"
         // Gemini 4 Argon
         case 1417, 1418: return "Gemini 4 Argon (High)"
         case 1419: return "Gemini 4 Argon (Low)"
@@ -3411,32 +4241,27 @@ nonisolated public enum AgyStatsService {
     private static func loadConversationsAndToolStats(
         conversationsDir: String,
         isGcpOrigin: Bool = false,
-        includeToolStats: Bool = false
+        includeToolStats: Bool = false,
+        preScannedEntries: [DirectoryEntry]? = nil
     ) async -> ([String: DbConversationData], [ToolStat], Bool) {
-        let fm = FileManager.default
-        let dirURL = URL(fileURLWithPath: conversationsDir, isDirectory: true)
-        guard let urls = try? fm.contentsOfDirectory(
-            at: dirURL,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return ([:], [], false)
+        let entries: [DirectoryEntry]
+        if let preScannedEntries {
+            entries = preScannedEntries
+        } else {
+            entries = scanDirectory(atPath: conversationsDir).entries
         }
+        guard !entries.isEmpty else { return ([:], [], false) }
 
         // Single bulk pass to collect .db and .db-wal metadata (eliminates hundreds of per-file stat syscalls)
         var walInfo: [String: (modDate: Date, size: Int64)] = [:]
         var dbURLs: [(url: URL, modDate: Date, size: Int64)] = []
-        dbURLs.reserveCapacity(urls.count)
+        dbURLs.reserveCapacity(entries.count)
 
-        for url in urls {
-            let name = url.lastPathComponent
-            let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-            let modDate = vals?.contentModificationDate ?? Date.distantPast
-            let size = Int64(vals?.fileSize ?? 0)
-            if name.hasSuffix(".db-wal") {
-                walInfo[url.path] = (modDate, size)
-            } else if name.hasSuffix(".db") {
-                dbURLs.append((url: url, modDate: modDate, size: size))
+        for entry in entries {
+            if entry.name.hasSuffix(".db-wal") {
+                walInfo[entry.url.path] = (entry.modDate, entry.size)
+            } else if entry.name.hasSuffix(".db") {
+                dbURLs.append((url: entry.url, modDate: entry.modDate, size: entry.size))
             }
         }
         guard !dbURLs.isEmpty else { return ([:], [], false) }
@@ -3526,10 +4351,7 @@ nonisolated public enum AgyStatsService {
         return (conversationsDict, toolStats, anyMiss)
     }
     
-    static func cleanAndMapModelName(_ name: String) -> String? {
-        let cleaned = name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        
-        let mappings: [(pattern: String, modelName: String)] = [
+    private static let modelNameMappings: [(pattern: String, modelName: String)] = [
             // Orchestrator variants
             ("orchestrator (neon)", "Orchestrator (Neon)"),
             ("orchestrator-neon", "Orchestrator (Neon)"),
@@ -3560,6 +4382,44 @@ nonisolated public enum AgyStatsService {
             ("neon-medium", "Gemini 4 Neon (Medium)"),
             ("neon-high", "Gemini 4 Neon (High)"),
             ("neon", "Gemini 4 Neon (High)"),
+
+            // Gemini 4 Helium (Standard API pricing: $1.50 / $7.50 / $0.075)
+            ("gemini-4-helium-xhigh", "Gemini 4 Helium (XHigh)"),
+            ("gemini-4-helium-minimal", "Gemini 4 Helium (Minimal)"),
+            ("gemini-4-helium-low", "Gemini 4 Helium (Low)"),
+            ("gemini-4-helium-medium", "Gemini 4 Helium (Medium)"),
+            ("gemini-4-helium-high", "Gemini 4 Helium (High)"),
+            ("gemini-4-helium", "Gemini 4 Helium (High)"),
+            ("gemini4helium-xhigh", "Gemini 4 Helium (XHigh)"),
+            ("gemini4helium-minimal", "Gemini 4 Helium (Minimal)"),
+            ("gemini4helium-low", "Gemini 4 Helium (Low)"),
+            ("gemini4helium-medium", "Gemini 4 Helium (Medium)"),
+            ("gemini4helium-high", "Gemini 4 Helium (High)"),
+            ("gemini4helium", "Gemini 4 Helium (High)"),
+            ("gemini-helium-xhigh", "Gemini 4 Helium (XHigh)"),
+            ("gemini-helium-minimal", "Gemini 4 Helium (Minimal)"),
+            ("gemini-helium-low", "Gemini 4 Helium (Low)"),
+            ("gemini-helium-medium", "Gemini 4 Helium (Medium)"),
+            ("gemini-helium-high", "Gemini 4 Helium (High)"),
+            ("gemini-helium", "Gemini 4 Helium (High)"),
+            ("gemini 4 helium (xhigh)", "Gemini 4 Helium (XHigh)"),
+            ("gemini 4 helium (minimal)", "Gemini 4 Helium (Minimal)"),
+            ("gemini 4 helium (low)", "Gemini 4 Helium (Low)"),
+            ("gemini 4 helium (medium)", "Gemini 4 Helium (Medium)"),
+            ("gemini 4 helium (high)", "Gemini 4 Helium (High)"),
+            ("gemini 4 helium", "Gemini 4 Helium (High)"),
+            ("gemini helium (xhigh)", "Gemini 4 Helium (XHigh)"),
+            ("gemini helium (minimal)", "Gemini 4 Helium (Minimal)"),
+            ("gemini helium (low)", "Gemini 4 Helium (Low)"),
+            ("gemini helium (medium)", "Gemini 4 Helium (Medium)"),
+            ("gemini helium (high)", "Gemini 4 Helium (High)"),
+            ("gemini helium", "Gemini 4 Helium (High)"),
+            ("helium-xhigh", "Gemini 4 Helium (XHigh)"),
+            ("helium-minimal", "Gemini 4 Helium (Minimal)"),
+            ("helium-low", "Gemini 4 Helium (Low)"),
+            ("helium-medium", "Gemini 4 Helium (Medium)"),
+            ("helium-high", "Gemini 4 Helium (High)"),
+            ("helium", "Gemini 4 Helium (High)"),
 
             // Gemini 4 Hydrogen (Standard API pricing: $1.50 / $7.50 / $0.075)
             ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
@@ -3731,13 +4591,20 @@ nonisolated public enum AgyStatsService {
             ("model_placeholder_m534", "Gemini 4 Neon (Low)"),
             ("model_placeholder_m535", "Gemini 4 Neon (XHigh)"),
             ("model_placeholder_m537", "Orchestrator (Neon)"),
+            ("model_placeholder_m556", "Gemini 4 Helium (High)"),
+            ("model_placeholder_m557", "Gemini 4 Helium (Medium)"),
+            ("model_placeholder_m558", "Gemini 4 Helium (Low)"),
+            ("model_placeholder_m559", "Gemini 4 Helium (XHigh)"),
             ("model_placeholder_m525", "Gemini 4 Hydrogen (High)"),
             ("model_placeholder_m526", "Gemini 4 Hydrogen (Medium)"),
             ("model_placeholder_m527", "Gemini 4 Hydrogen (Low)"),
             ("model_placeholder_m528", "Gemini 4 Hydrogen (XHigh)"),
             ("model_placeholder_m461", "Gemini 4 Hydrogen (High)"),
             ("model_placeholder_m462", "Gemini 4 Hydrogen (High)"),
+            ("model_placeholder_m427", "Gemini 4 Carbon (High)"),
             ("model_placeholder_m437", "Gemini 4 Carbon (High)"),
+            ("model_placeholder_m438", "Gemini 4 Carbon (Low)"),
+            ("model_placeholder_m667", "Orchestrator (Carbon)"),
             ("model_placeholder_m670", "Gemini 4 Carbon (High)"),
             ("model_placeholder_m417", "Gemini 4 Argon (High)"),
             ("model_placeholder_m418", "Gemini 4 Argon (High)"),
@@ -3769,20 +4636,19 @@ nonisolated public enum AgyStatsService {
             ("gemini-3-flash", "Gemini 3.7 Flash (High)"),
             ("gemini-2.0-flash", "Gemini 3.7 Flash (High)"),
             ("gemini-5h", "Gemini 3.7 Flash (High)")
-        ]
-        
-        for mapping in mappings {
-            if cleaned.contains(mapping.pattern) {
-                return mapping.modelName
-            }
-        }
-        
-        let knownModelNames = [
+    ]
+
+    private static let knownModelNamePairs: [(lower: String, canonical: String)] = [
             "Gemini 4 Neon (Low)",
             "Gemini 4 Neon (Medium)",
             "Gemini 4 Neon (High)",
             "Gemini 4 Neon (XHigh)",
             "Orchestrator (Neon)",
+            "Gemini 4 Helium (Minimal)",
+            "Gemini 4 Helium (Low)",
+            "Gemini 4 Helium (Medium)",
+            "Gemini 4 Helium (High)",
+            "Gemini 4 Helium (XHigh)",
             "Gemini 4 Hydrogen (Low)",
             "Gemini 4 Hydrogen (Medium)",
             "Gemini 4 Hydrogen (High)",
@@ -3820,26 +4686,47 @@ nonisolated public enum AgyStatsService {
             "Claude Opus 4.6 (Thinking)",
             "GPT-OSS 120B (Medium)",
             "GPT-OSS-120B"
-        ]
-        for knownName in knownModelNames {
-            if cleaned.contains(knownName.lowercased()) {
-                return knownName
+    ].map { (lower: $0.lowercased(), canonical: $0) }
+
+    static func cleanAndMapModelName(_ name: String) -> String? {
+        if let cached = cleanModelNameCacheLock.withLock({ cleanModelNameCache[name] }) {
+            return cached
+        }
+        let cleaned = name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        var resolved: String? = nil
+        for mapping in modelNameMappings {
+            if cleaned.contains(mapping.pattern) {
+                resolved = mapping.modelName
+                break
             }
         }
-        
-        return nil
+        if resolved == nil {
+            for pair in knownModelNamePairs {
+                if cleaned.contains(pair.lower) {
+                    resolved = pair.canonical
+                    break
+                }
+            }
+        }
+        cleanModelNameCacheLock.withLock {
+            if cleanModelNameCache.count > 1024 {
+                cleanModelNameCache.removeAll(keepingCapacity: true)
+            }
+            cleanModelNameCache[name] = resolved
+        }
+        return resolved
     }
     
     static func enforceDateModelValidity(modelName: String, date: Date, aug2026: Date, sep2026: Date) -> String {
         if date < aug2026 {
-            if modelName.contains("3.7") || modelName.contains("3.8") || modelName.contains("Argon") || modelName.contains("Carbon") || modelName.contains("Hydrogen") || modelName.contains("Neon") {
+            if modelName.contains("3.7") || modelName.contains("3.8") || modelName.contains("Argon") || modelName.contains("Carbon") || modelName.contains("Helium") || modelName.contains("Hydrogen") || modelName.contains("Neon") {
                 return "Gemini 3.6 Flash (High)"
             }
             if modelName.contains("5.5") {
                 return modelName.contains("Opus") ? "Claude Opus 4.6 (Thinking)" : "Claude Sonnet 4.6 (Thinking)"
             }
         } else if date < sep2026 {
-            if modelName.contains("3.8") || modelName.contains("Argon") || modelName.contains("Carbon") || modelName.contains("Hydrogen") || modelName.contains("Neon") {
+            if modelName.contains("3.8") || modelName.contains("Argon") || modelName.contains("Carbon") || modelName.contains("Helium") || modelName.contains("Hydrogen") || modelName.contains("Neon") {
                 return "Gemini 3.7 Flash (High)"
             }
             if modelName.contains("5.5") {

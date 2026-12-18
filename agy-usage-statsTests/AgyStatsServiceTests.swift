@@ -602,4 +602,190 @@ struct AgyStatsServiceTests {
         let todayBucket = stats.dailyUsage.last
         #expect(abs((todayBucket?.quotaModelBreakdown["Gemini 4 Neon (High)"] ?? 0) - 18.15) < 0.0001)
     }
+
+    @Test
+    func testBinaryCacheV4RoundTripAndPerformance() throws {
+        var convs: [String: AgyStatsService.ConversationCacheEntry] = [:]
+        let baseDate = Date(timeIntervalSince1970: 1_797_000_000)
+        for i in 0..<200 {
+            let cid = "conv-\(i)"
+            let gens: [AgyStatsService.DbGeneration] = (0..<25).map { (g: Int) -> AgyStatsService.DbGeneration in
+                let ts: Date = baseDate.addingTimeInterval(Double(i * 100 + g))
+                let model: String = g % 2 == 0 ? "Gemini 4 Helium (High)" : "Gemini 4 Neon (High)"
+                return AgyStatsService.DbGeneration(
+                    idx: g,
+                    size: 1024 + g,
+                    timestamp: ts,
+                    modelName: model,
+                    inputTokens: 1000 + g,
+                    outputTokens: 200 + g,
+                    cachedInputTokens: 500,
+                    isGcpOrigin: i % 10 == 0,
+                    isExplicitConsumer: i % 10 != 0,
+                    hasProtobufMetadata: true
+                )
+            }
+            convs["/tmp/\(cid).db"] = AgyStatsService.ConversationCacheEntry(
+                modificationDate: baseDate,
+                fileSize: Int64(4096 + i),
+                walModificationDate: i % 3 == 0 ? baseDate.addingTimeInterval(5) : nil,
+                walFileSize: i % 3 == 0 ? 512 : nil,
+                conversationData: AgyStatsService.DbConversationData(conversationId: cid, startTime: baseDate, generations: gens),
+                toolCounts: ["run_command": i % 5]
+            )
+        }
+        let cache = AgyStatsService.PersistentParseCache(
+            schemaVersion: 4,
+            conversations: convs,
+            authLogs: ["/tmp/cli-1.log": AgyStatsService.LogFileEntry(
+                modDate: baseDate,
+                size: 1234,
+                transitions: [AgyStatsService.AuthTransition(timestamp: baseDate, isGcp: false, email: "sam@gmail.com", gcpProject: nil)]
+            )],
+            modelLogs: ["/tmp/cli-1.log": AgyStatsService.ModelLogFileEntry(
+                modDate: baseDate,
+                size: 1234,
+                transitions: [AgyStatsService.ModelTransition(timestamp: baseDate, modelName: "Gemini 4 Helium (High)")]
+            )],
+            gcpConsumerLogs: ["/tmp/gcp-1.log": AgyStatsService.GcpConsumerLogEntry(
+                modDate: baseDate,
+                size: 555,
+                consumerConvIds: ["conv-1", "conv-2"]
+            )]
+        )
+
+        let tEnc = ContinuousClock.now
+        let encoded = AgyStatsService.encodeBinaryCache(cache)
+        let encDur = tEnc.duration(to: .now)
+        let tDec = ContinuousClock.now
+        let decoded = try #require(AgyStatsService.decodeBinaryCache(encoded))
+        let decDur = tDec.duration(to: .now)
+        print("PERF BinaryCache v4 (200 convs / 5,000 gens): size=\(encoded.count)B encode=\(encDur) decode=\(decDur)")
+
+        #expect(decoded == cache)
+        #expect(decDur < .milliseconds(500))
+    }
+
+    @Test
+    func testIncrementalHistoryTailAppendParity() async throws {
+        let rootDir = FileManager.default.temporaryDirectory.appendingPathComponent("inc-hist-\(UUID().uuidString)")
+        let convDir = rootDir.appendingPathComponent("conversations")
+        let emptyGcp = rootDir.appendingPathComponent("gcp-empty")
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: emptyGcp, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            AgyStatsService.clearCaches()
+        }
+
+        let histURL = rootDir.appendingPathComponent("history.jsonl")
+        let nowMs = Int64(floor(Date().timeIntervalSince1970) * 1000)
+        let line1 = "{\"display\":\"first\",\"timestamp\":\(nowMs - 20_000),\"workspace\":\"/tmp/wsA\",\"conversationId\":\"c1\"}\n"
+        let line2 = "{\"display\":\"second\",\"timestamp\":\(nowMs - 10_000),\"workspace\":\"/tmp/wsB\",\"conversationId\":\"c2\"}\n"
+        try (line1 + line2).write(to: histURL, atomically: true, encoding: .utf8)
+
+        AgyStatsService.clearCaches()
+        let (s1, _) = await AgyStatsService.loadStats(cliDir: rootDir.path, gcpCliDir: emptyGcp.path)
+        #expect(s1.totalQueries == 2)
+
+        // Append line 3 in-place preserving inode
+        let line3 = "{\"display\":\"third\",\"timestamp\":\(nowMs),\"workspace\":\"/tmp/wsA\",\"conversationId\":\"c3\"}\n"
+        let handle = try FileHandle(forWritingTo: histURL)
+        try handle.seekToEnd()
+        handle.write(Data(line3.utf8))
+        try handle.close()
+
+        let (incStats, _) = await AgyStatsService.loadStats(cliDir: rootDir.path, gcpCliDir: emptyGcp.path)
+        AgyStatsService.clearCaches()
+        let (freshStats, _) = await AgyStatsService.loadStats(cliDir: rootDir.path, gcpCliDir: emptyGcp.path)
+
+        #expect(incStats.totalQueries == 3)
+        #expect(incStats.totalQueries == freshStats.totalQueries)
+        #expect(incStats.queriesToday == freshStats.queriesToday)
+        #expect(incStats.workspaces == freshStats.workspaces)
+        #expect(incStats.recentQueries.map(\.display) == freshStats.recentQueries.map(\.display))
+    }
+
+    @Test
+    func testConversationAggregationCacheParityAndSpeed() async throws {
+        let rootDir = FileManager.default.temporaryDirectory.appendingPathComponent("agg-cache-\(UUID().uuidString)")
+        let convDir = rootDir.appendingPathComponent("conversations")
+        let emptyGcp = rootDir.appendingPathComponent("gcp-empty")
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: emptyGcp, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            AgyStatsService.clearCaches()
+        }
+
+        let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+        var histLines: [String] = []
+
+        func makeGenBlob(enumId: Int, inTok: Int, outTok: Int, cachedTok: Int) -> Data {
+            var f4 = Data()
+            f4.append(encodeField(tag: 1, varint: enumId))
+            f4.append(encodeField(tag: 2, varint: inTok))
+            f4.append(encodeField(tag: 3, varint: outTok))
+            f4.append(encodeField(tag: 5, varint: cachedTok))
+            var kv = Data()
+            kv.append(encodeField(tag: 1, string: "last_step_index"))
+            kv.append(encodeField(tag: 2, string: "0"))
+            var f1 = Data()
+            f1.append(encodeField(tag: 4, bytes: f4))
+            f1.append(encodeField(tag: 20, bytes: kv))
+            return encodeField(tag: 1, bytes: f1)
+        }
+
+        // Create 150 historical DBs (>15 days ago) + 1 active DB (today)
+        for i in 0..<150 {
+            let cid = "hist-\(i)"
+            let ts = now.addingTimeInterval(-Double(15 + (i % 20)) * 86_400)
+            histLines.append("{\"display\":\"q\(i)\",\"timestamp\":\(Int64(ts.timeIntervalSince1970 * 1000)),\"workspace\":\"/tmp/h\",\"conversationId\":\"\(cid)\"}")
+            var db: OpaquePointer?
+            #expect(sqlite3_open(convDir.appendingPathComponent("\(cid).db").path, &db) == SQLITE_OK)
+            #expect(sqlite3_exec(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB, step_payload BLOB);", nil, nil, nil) == SQLITE_OK)
+            #expect(sqlite3_exec(db, "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);", nil, nil, nil) == SQLITE_OK)
+            insertStep(db: db, idx: 0, metadata: makeStepMetadata(timestamp: ts))
+            let blob = makeGenBlob(enumId: 1556, inTok: 100_000, outTok: 20_000, cachedTok: 50_000)
+            insertGen(db: db, idx: 0, data: blob, size: blob.count)
+            sqlite3_close(db)
+        }
+
+        let activePath = convDir.appendingPathComponent("active-today.db").path
+        var activeDb: OpaquePointer?
+        #expect(sqlite3_open(activePath, &activeDb) == SQLITE_OK)
+        #expect(sqlite3_exec(activeDb, "PRAGMA journal_mode=WAL;", nil, nil, nil) == SQLITE_OK)
+        #expect(sqlite3_exec(activeDb, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB, step_payload BLOB);", nil, nil, nil) == SQLITE_OK)
+        #expect(sqlite3_exec(activeDb, "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);", nil, nil, nil) == SQLITE_OK)
+        insertStep(db: activeDb, idx: 0, metadata: makeStepMetadata(timestamp: now.addingTimeInterval(-60)))
+        let blob1 = makeGenBlob(enumId: 1556, inTok: 100_000, outTok: 10_000, cachedTok: 0)
+        insertGen(db: activeDb, idx: 0, data: blob1, size: blob1.count)
+        histLines.append("{\"display\":\"active\",\"timestamp\":\(Int64((now.addingTimeInterval(-60)).timeIntervalSince1970 * 1000)),\"workspace\":\"/tmp/a\",\"conversationId\":\"active-today\"}")
+        try (histLines.joined(separator: "\n") + "\n").write(to: rootDir.appendingPathComponent("history.jsonl"), atomically: true, encoding: .utf8)
+
+        AgyStatsService.clearCaches()
+        let tCold = ContinuousClock.now
+        _ = await AgyStatsService.loadStats(cliDir: rootDir.path, gcpCliDir: emptyGcp.path)
+        let coldDur = tCold.duration(to: .now)
+
+        // Mutate active DB WAL to force an incremental refresh (bypassing top-level statsCache while hitting convAggCache!)
+        insertStep(db: activeDb, idx: 1, metadata: makeStepMetadata(timestamp: now))
+        let blob2 = makeGenBlob(enumId: 1532, inTok: 200_000, outTok: 50_000, cachedTok: 0)
+        insertGen(db: activeDb, idx: 1, data: blob2, size: blob2.count)
+        sqlite3_close(activeDb)
+
+        let tInc = ContinuousClock.now
+        let (incStats, _) = await AgyStatsService.loadStats(cliDir: rootDir.path, gcpCliDir: emptyGcp.path)
+        let incDur = tInc.duration(to: .now)
+
+        AgyStatsService.clearCaches()
+        let (refStats, _) = await AgyStatsService.loadStats(cliDir: rootDir.path, gcpCliDir: emptyGcp.path)
+        print("PERF ConvAgg (150 hist + 1 active WAL): cold=\(coldDur) incremental=\(incDur)")
+
+        #expect(abs(incStats.totalCostEstimate - refStats.totalCostEstimate) < 0.0001)
+        #expect(abs(incStats.todayCostEstimate - refStats.todayCostEstimate) < 0.0001)
+        #expect(abs(incStats.weeklyCostEstimate - refStats.weeklyCostEstimate) < 0.0001)
+        #expect(incStats.dailyUsage.count == refStats.dailyUsage.count)
+        #expect(incStats.modelDistribution == refStats.modelDistribution)
+    }
 }
