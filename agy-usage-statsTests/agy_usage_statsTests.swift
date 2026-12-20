@@ -3925,6 +3925,48 @@ struct agy_usage_statsTests {
         #expect(GeminiWebQuotaService.loadQuerySignature(userDefaults: sigDefaults) == nil)
     }
 
+    @Test func testGeminiWebBrowserStorePrioritizationAndAuthCookieDetection() {
+        // parseAgentCookieStores: trims, drops blanks, de-duplicates, preserves order
+        let parsed = GeminiWebQuotaService.parseAgentCookieStores("  brave/Default \n\nchrome/Default\nbrave/Default\r\n   \nardia/Default\n")
+        #expect(parsed == ["brave/Default", "chrome/Default", "ardia/Default"])
+
+        // prioritizeBrowserStores: guest dropped, Brave first, natural profile ordering, Chrome, other */Default, rest
+        let stores = [
+            "ardia/Default", "chrome/Profile 1", "brave/Profile 10", "chrome/Guest Profile",
+            "brave/Profile 2", "chrome/Default", "brave/Default", "dia/Profile 11", "brave/System Profile"
+        ]
+        let ordered = GeminiWebQuotaService.prioritizeBrowserStores(stores)
+        #expect(ordered == [
+            "brave/Default", "brave/Profile 2", "brave/Profile 10",
+            "chrome/Default", "chrome/Profile 1",
+            "ardia/Default", "dia/Profile 11"
+        ])
+
+        // preferredStore (case-insensitive) wins; unknown preferred is ignored
+        let preferred = GeminiWebQuotaService.prioritizeBrowserStores(stores, preferredStore: "  CHROME/default ")
+        #expect(preferred.first == "chrome/Default")
+        #expect(preferred.count == ordered.count)
+        let ignored = GeminiWebQuotaService.prioritizeBrowserStores(stores, preferredStore: "firefox/Default")
+        #expect(ignored == ordered)
+
+        // hasGoogleAuthCookie
+        #expect(GeminiWebQuotaService.hasGoogleAuthCookie("NID=abc; SID=xyz; _ga=1"))
+        #expect(GeminiWebQuotaService.hasGoogleAuthCookie("NID=abc; __Secure-1PSID=xyz"))
+        #expect(!GeminiWebQuotaService.hasGoogleAuthCookie("NID=abc; _ga=1"))
+        #expect(!GeminiWebQuotaService.hasGoogleAuthCookie("SID=; NID=abc"))
+        #expect(!GeminiWebQuotaService.hasGoogleAuthCookie(""))
+
+        // saveBrowserStore / loadBrowserStore round-trip
+        let suite = "test-gw-store-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(GeminiWebQuotaService.loadBrowserStore(userDefaults: defaults) == nil)
+        GeminiWebQuotaService.saveBrowserStore("brave/Default", userDefaults: defaults)
+        #expect(GeminiWebQuotaService.loadBrowserStore(userDefaults: defaults) == "brave/Default")
+        GeminiWebQuotaService.saveBrowserStore(nil, userDefaults: defaults)
+        #expect(GeminiWebQuotaService.loadBrowserStore(userDefaults: defaults) == nil)
+    }
+
     @Test func testGeminiWebTabSlotsSmartGlyphsAndMenuBarRendering() {
         let suiteName = "test-suite-\(UUID().uuidString)"
         let isolatedDefaults = UserDefaults(suiteName: suiteName)!

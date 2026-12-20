@@ -82,6 +82,7 @@ nonisolated public enum GeminiWebQuotaService {
 
     private struct CachedCookie {
         let header: String
+        let store: String?
         let timestamp: Date
     }
 
@@ -125,6 +126,7 @@ nonisolated public enum GeminiWebQuotaService {
 
     private static let persistedQuotaDefaultsKey = "agy_lastKnownGeminiWebQuota"
     private static let querySignatureDefaultsKey = "agy_geminiWebQuerySignature"
+    private static let browserStoreDefaultsKey = "agy_geminiWebBrowserStore"
     private static let persistedCostLedgerDefaultsKey = "agy_geminiWebCostLedger"
 
     private static let fetchCacheTTL: TimeInterval = 60.0
@@ -233,6 +235,101 @@ nonisolated public enum GeminiWebQuotaService {
             return nil
         }
         return raw
+    }
+
+    public static func saveBrowserStore(_ store: String?, userDefaults: UserDefaults = defaultStore) {
+        if let store = store?.trimmingCharacters(in: .whitespacesAndNewlines), !store.isEmpty {
+            userDefaults.set(store, forKey: browserStoreDefaultsKey)
+        } else {
+            userDefaults.removeObject(forKey: browserStoreDefaultsKey)
+        }
+    }
+
+    public static func loadBrowserStore(userDefaults: UserDefaults = defaultStore) -> String? {
+        guard let raw = userDefaults.string(forKey: browserStoreDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    /// Parses `agentcookie stores` stdout: one `browser/profile` per line, trimmed, de-duplicated, order preserved.
+    public static func parseAgentCookieStores(_ output: String) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            if seen.insert(line).inserted {
+                result.append(line)
+            }
+        }
+        return result
+    }
+
+    /// Orders browser profile stores for session probing: preferred (last working) store first, then Brave,
+    /// then Chrome, then any other `*/Default`, then the rest. Guest/System profiles are dropped.
+    public static func prioritizeBrowserStores(_ stores: [String], preferredStore: String? = nil) -> [String] {
+        let preferred = preferredStore?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let preferredKey = (preferred?.isEmpty == false) ? preferred : nil
+
+        var seen: Set<String> = []
+        var unique: [String] = []
+        for raw in stores {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if seen.insert(trimmed.lowercased()).inserted {
+                unique.append(trimmed)
+            }
+        }
+
+        let filtered = unique.filter { store in
+            let lower = store.lowercased()
+            guard let slash = lower.firstIndex(of: "/") else { return true }
+            let profile = String(lower[lower.index(after: slash)...])
+            return profile != "guest profile" && profile != "system profile"
+        }
+
+        func rank(_ store: String) -> Int {
+            let lower = store.lowercased()
+            if let preferredKey, lower == preferredKey { return 0 }
+            if lower == "brave/default" { return 1 }
+            if lower.hasPrefix("brave/") { return 2 }
+            if lower == "chrome/default" { return 3 }
+            if lower.hasPrefix("chrome/") { return 4 }
+            if lower.hasSuffix("/default") { return 5 }
+            return 6
+        }
+
+        return filtered.enumerated().sorted { lhs, rhs in
+            let lr = rank(lhs.element)
+            let rr = rank(rhs.element)
+            if lr != rr { return lr < rr }
+            let cmp = lhs.element.localizedStandardCompare(rhs.element)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return lhs.offset < rhs.offset
+        }.map { $0.element }
+    }
+
+    /// True when the `Cookie` header carries at least one non-empty Google account auth cookie.
+    public static func hasGoogleAuthCookie(_ cookieHeader: String) -> Bool {
+        let authNames: Set<String> = [
+            "SID", "__Secure-1PSID", "__Secure-3PSID", "SSID", "SAPISID",
+            "__Secure-1PAPISID", "__Secure-3PAPISID"
+        ]
+        for part in cookieHeader.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let name = String(trimmed[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if authNames.contains(name) && !value.isEmpty {
+                return true
+            }
+        }
+        return false
     }
 
     public static func saveCostLedger(_ ledger: GeminiWebCostLedger, userDefaults: UserDefaults = defaultStore) {
@@ -388,73 +485,165 @@ nonisolated public enum GeminiWebQuotaService {
         }
 
         let persistedFallback = loadPersistedQuota(userDefaults: userDefaults, now: now)
-        let normalizedManual = normalizeManualCookieHeader(manualCookieHeader)
-        let usingManualCookie = normalizedManual != nil
 
-        guard var cookieHeader = await resolveCookieHeader(
-            manualHeader: normalizedManual,
-            forceRefresh: forceRefresh && !usingManualCookie
-        ) else {
-            let res = FetchResult(
-                quota: persistedFallback,
-                status: .missingSession("No gemini.google.com browser session found. Sign in at gemini.google.com in Brave (or paste a Cookie header in Settings).")
-            )
-            cacheResult(res, at: now)
-            return res
-        }
-
-        var attempt = 0
-        while attempt < 2 {
-            attempt += 1
+        if let manual = normalizeManualCookieHeader(manualCookieHeader) {
             let outcome = await executeQuotaFetch(
-                cookie: cookieHeader,
-                forceTokenRefresh: forceRefresh || attempt > 1,
+                cookie: manual,
+                forceTokenRefresh: forceRefresh,
                 persistedEmail: persistedFallback?.accountEmail,
                 userDefaults: userDefaults
             )
+            let res: FetchResult
             switch outcome {
             case .success(let quota):
                 savePersistedQuota(quota, userDefaults: userDefaults)
-                let res = FetchResult(quota: quota, status: .connected)
-                cacheResult(res, at: Date())
-                return res
-
+                res = FetchResult(quota: quota, status: .connected)
             case .signedOut:
                 lock.withLock {
                     cachedPageTokens = nil
                     cachedXsrfToken = nil
                 }
-                if !usingManualCookie && attempt == 1 {
-                    lock.withLock {
-                        cachedAutoCookie = nil
-                        cachedAccountEmail = nil
-                    }
-                    if let refreshed = await resolveCookieHeader(manualHeader: nil, forceRefresh: true),
-                       refreshed != cookieHeader {
-                        cookieHeader = refreshed
-                        continue
-                    }
-                }
-                let res = FetchResult(
-                    quota: persistedFallback,
-                    status: .sessionExpired("Gemini Web session expired. Sign in at gemini.google.com in Brave and refresh.")
-                )
-                cacheResult(res, at: Date())
-                return res
-
+                res = FetchResult(quota: persistedFallback, status: .sessionExpired(sessionExpiredMessage))
             case .failure(let message):
-                let res = FetchResult(quota: persistedFallback, status: .error(message))
-                cacheResult(res, at: Date())
-                return res
+                res = FetchResult(quota: persistedFallback, status: .error(message))
             }
+            cacheResult(res, at: Date())
+            return res
         }
 
-        let res = FetchResult(
-            quota: persistedFallback,
-            status: .sessionExpired("Gemini Web session expired. Sign in at gemini.google.com in Brave and refresh.")
+        let res = await fetchUsageUsingBrowserSession(
+            forceRefresh: forceRefresh,
+            persistedFallback: persistedFallback,
+            userDefaults: userDefaults,
+            now: now
         )
         cacheResult(res, at: Date())
         return res
+    }
+
+    private static let sessionExpiredMessage = "Gemini Web session expired. Sign in at gemini.google.com in Brave and refresh."
+    private static let missingSessionMessage = "No gemini.google.com browser session found. Sign in at gemini.google.com in Brave (or paste a Cookie header in Settings)."
+
+    /// Automatic browser-session path. Cookies are always resolved from ONE browser profile store at a time
+    /// (`agentcookie cookies --store <browser/profile>`), because the default union across Brave/Chrome/Ardia
+    /// profiles mixes incompatible Google sessions and makes gemini.google.com reject the request.
+    private static func fetchUsageUsingBrowserSession(
+        forceRefresh: Bool,
+        persistedFallback: GeminiWebQuotaInfo?,
+        userDefaults: UserDefaults,
+        now: Date
+    ) async -> FetchResult {
+        var triedHeaders: Set<String> = []
+        var sawAnyCookie = false
+        var sawSignedOut = false
+
+        // Warm path: reuse the last working cookie (and cached tokens) without touching agentcookie.
+        if !forceRefresh {
+            let cached = lock.withLock { () -> CachedCookie? in
+                guard let entry = cachedAutoCookie,
+                      now.timeIntervalSince(entry.timestamp) < autoCookieCacheTTL else {
+                    return nil
+                }
+                return entry
+            }
+            if let cached {
+                let outcome = await executeQuotaFetch(
+                    cookie: cached.header,
+                    forceTokenRefresh: false,
+                    persistedEmail: persistedFallback?.accountEmail,
+                    userDefaults: userDefaults
+                )
+                switch outcome {
+                case .success(let quota):
+                    savePersistedQuota(quota, userDefaults: userDefaults)
+                    return FetchResult(quota: quota, status: .connected)
+                case .failure(let message):
+                    return FetchResult(quota: persistedFallback, status: .error(message))
+                case .signedOut:
+                    lock.withLock {
+                        cachedPageTokens = nil
+                        cachedXsrfToken = nil
+                        cachedAutoCookie = nil
+                        cachedAccountEmail = nil
+                    }
+                    triedHeaders.insert(cached.header)
+                    sawAnyCookie = true
+                    sawSignedOut = true
+                }
+            }
+        }
+
+        guard let executable = findAgentCookieBinary() else {
+            return FetchResult(quota: persistedFallback, status: .missingSession(missingSessionMessage))
+        }
+
+        let persistedStore = loadBrowserStore(userDefaults: userDefaults)
+        let stores = await listAgentCookieStores(executable: executable)
+
+        var candidates: [String?] = [nil]
+        if !stores.isEmpty {
+            let preferred = forceRefresh ? nil : persistedStore
+            candidates = prioritizeBrowserStores(stores, preferredStore: preferred).map { Optional($0) } + [nil]
+        }
+
+        for candidateStore in candidates {
+            guard let header = await fetchScopedCookieHeader(executable: executable, store: candidateStore),
+                  !header.isEmpty else {
+                continue
+            }
+            if candidateStore != nil && !hasGoogleAuthCookie(header) {
+                continue
+            }
+            if !triedHeaders.insert(header).inserted {
+                continue
+            }
+            sawAnyCookie = true
+
+            // Never leak tokens or account metadata from one profile into another.
+            lock.withLock {
+                cachedPageTokens = nil
+                cachedXsrfToken = nil
+                cachedAccountEmail = nil
+            }
+
+            let storePersistedEmail = (candidateStore == nil || candidateStore == persistedStore)
+                ? persistedFallback?.accountEmail
+                : nil
+            let outcome = await executeQuotaFetch(
+                cookie: header,
+                forceTokenRefresh: true,
+                persistedEmail: storePersistedEmail,
+                userDefaults: userDefaults
+            )
+            switch outcome {
+            case .success(let quota):
+                lock.withLock {
+                    cachedAutoCookie = CachedCookie(header: header, store: candidateStore, timestamp: Date())
+                }
+                if let candidateStore {
+                    saveBrowserStore(candidateStore, userDefaults: userDefaults)
+                }
+                savePersistedQuota(quota, userDefaults: userDefaults)
+                return FetchResult(quota: quota, status: .connected)
+
+            case .signedOut:
+                sawSignedOut = true
+                lock.withLock {
+                    cachedPageTokens = nil
+                    cachedXsrfToken = nil
+                    cachedAccountEmail = nil
+                }
+                continue
+
+            case .failure(let message):
+                return FetchResult(quota: persistedFallback, status: .error(message))
+            }
+        }
+
+        if sawSignedOut || sawAnyCookie {
+            return FetchResult(quota: persistedFallback, status: .sessionExpired(sessionExpiredMessage))
+        }
+        return FetchResult(quota: persistedFallback, status: .missingSession(missingSessionMessage))
     }
 
     private enum InternalOutcome {
@@ -1500,47 +1689,35 @@ nonisolated public enum GeminiWebQuotaService {
 
     // MARK: - Automatic Browser Cookie Resolution (`agentcookie`)
 
-    private static func resolveCookieHeader(manualHeader: String?, forceRefresh: Bool) async -> String? {
-        if let manualHeader, !manualHeader.isEmpty {
-            return manualHeader
+    private static func listAgentCookieStores(executable: String) async -> [String] {
+        guard let data = await runAgentCookieProcessData(executablePath: executable, arguments: ["stores"]),
+              let text = String(data: data, encoding: .utf8) else {
+            return []
         }
-        let now = Date()
-        if !forceRefresh {
-            let cached = lock.withLock { () -> String? in
-                guard let entry = cachedAutoCookie, now.timeIntervalSince(entry.timestamp) < autoCookieCacheTTL else {
-                    return nil
-                }
-                return entry.header
-            }
-            if let cached {
-                return cached
-            }
-        }
+        return parseAgentCookieStores(text)
+    }
 
-        guard let executable = findAgentCookieBinary() else {
-            return nil
-        }
+    /// Resolves a scoped `Cookie` header from exactly one browser profile store (never a cross-profile union).
+    /// A `nil` store reads agentcookie's default union (sidecar + all profiles) and is only used as a last resort.
+    private static func fetchScopedCookieHeader(executable: String, store: String?) async -> String? {
+        let storeArgs: [String] = store.map { ["--store", $0] } ?? []
 
-        var scopedHeader: String? = nil
-
-        // Single JSON query for `google.com` covers both `.google.com` auth cookies and `gemini.google.com` cookies.
         if let googleJson = await runAgentCookieProcessData(
             executablePath: executable,
-            arguments: ["cookies", "--domain", "google.com", "--json"]
-        ) {
-            scopedHeader = buildScopedCookieHeader(fromJSON: googleJson, requestPath: "/")
+            arguments: ["cookies", "--domain", "google.com"] + storeArgs + ["--json"]
+        ), let header = buildScopedCookieHeader(fromJSON: googleJson, requestPath: "/") {
+            return header
         }
 
-        if scopedHeader == nil,
-           let geminiJson = await runAgentCookieProcessData(
+        if let geminiJson = await runAgentCookieProcessData(
             executablePath: executable,
-            arguments: ["cookies", "--domain", "gemini.google.com", "--json"]
-           ) {
-            scopedHeader = buildScopedCookieHeader(fromJSON: geminiJson, requestPath: "/")
+            arguments: ["cookies", "--domain", "gemini.google.com"] + storeArgs + ["--json"]
+        ), let header = buildScopedCookieHeader(fromJSON: geminiJson, requestPath: "/") {
+            return header
         }
 
         // Last-resort fallback only on `gemini.google.com` plain-text (never plain-text `google.com`).
-        if scopedHeader == nil,
+        if store == nil,
            let rawData = await runAgentCookieProcessData(
             executablePath: executable,
             arguments: ["cookies", "--domain", "gemini.google.com"]
@@ -1548,18 +1725,10 @@ nonisolated public enum GeminiWebQuotaService {
            let rawStr = String(data: rawData, encoding: .utf8) {
             let cleaned = rawStr.trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleaned.isEmpty {
-                scopedHeader = mergeCookieHeaders([cleaned])
+                return mergeCookieHeaders([cleaned])
             }
         }
-
-        guard let resolved = scopedHeader else {
-            return nil
-        }
-
-        lock.withLock {
-            cachedAutoCookie = CachedCookie(header: resolved, timestamp: Date())
-        }
-        return resolved
+        return nil
     }
 
     private static func findAgentCookieBinary() -> String? {
