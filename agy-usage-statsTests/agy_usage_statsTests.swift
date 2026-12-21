@@ -4508,6 +4508,63 @@ struct agy_usage_statsTests {
         MuseQuotaService.saveBrowserStore("   ", userDefaults: isolatedDefaults)
         #expect(MuseQuotaService.loadBrowserStore(userDefaults: isolatedDefaults) == nil)
     }
+
+    @Test func testGeminiWebMultiAccountPersistenceAndSwitching() {
+        let now = Date(timeIntervalSince1970: 1_797_878_000)
+        #expect(GeminiWebQuotaService.authUserPrefix(nil) == "")
+        #expect(GeminiWebQuotaService.authUserPrefix(0) == "/u/0")
+        #expect(GeminiWebQuotaService.authUserPrefix(2) == "/u/2")
+
+        let acct0 = GeminiWebQuotaInfo(
+            accountEmail: "primary@gmail.com",
+            planName: "Gemini Pro",
+            fiveHour: GeminiWebWindowQuota(percentUsed: 8, resetsAt: now.addingTimeInterval(3600), remaining: 2210, limit: 2400, windowDuration: 18000),
+            weekly: GeminiWebWindowQuota(percentUsed: 80, resetsAt: now.addingTimeInterval(86400), remaining: 3790, limit: 19196, windowDuration: 604800),
+            lastUpdated: now,
+            authUserIndex: 0
+        )
+        let acct1 = GeminiWebQuotaInfo(
+            accountEmail: "secondary@gmail.com",
+            planName: "Gemini Pro",
+            fiveHour: GeminiWebWindowQuota(percentUsed: 40, resetsAt: now.addingTimeInterval(3600), remaining: 1440, limit: 2400, windowDuration: 18000),
+            weekly: GeminiWebWindowQuota(percentUsed: 4.5, resetsAt: now.addingTimeInterval(86400), remaining: 46219, limit: 48384, windowDuration: 604800),
+            lastUpdated: now,
+            authUserIndex: 1
+        )
+        #expect(acct0.usageURL == "https://gemini.google.com/u/0/usage")
+        #expect(acct1.usageURL == "https://gemini.google.com/u/1/usage")
+        #expect(acct0.normalizedForCurrentTime(now: now).authUserIndex == 0)
+        #expect(acct1.shortAccountLabel == "secondary")
+
+        let suiteName = "test-gw-multi-\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        // Legacy single-account fallback
+        GeminiWebQuotaService.savePersistedQuota(acct0, userDefaults: isolatedDefaults)
+        #expect(GeminiWebQuotaService.loadPersistedAccounts(userDefaults: isolatedDefaults, now: now).count == 1)
+
+        // Multi-account save/load preserves order
+        GeminiWebQuotaService.savePersistedAccounts([acct1, acct0], userDefaults: isolatedDefaults)
+        let loaded = GeminiWebQuotaService.loadPersistedAccounts(userDefaults: isolatedDefaults, now: now)
+        #expect(loaded.count == 2)
+        #expect(loaded[0].accountEmail == "primary@gmail.com")
+        #expect(loaded[1].accountEmail == "secondary@gmail.com")
+
+        // ViewModel switches quota AND isolates per-account ledgers cleanly
+        let vm = AgyStatsViewModel(userDefaults: isolatedDefaults)
+        #expect(vm.geminiWebAccounts.count == 2)
+        #expect(vm.geminiWebQuota?.accountEmail == "primary@gmail.com")
+
+        _ = vm.recordGeminiWebQuotaSnapshot(acct0, at: now)
+        _ = vm.recordGeminiWebQuotaSnapshot(acct1, at: now)
+        vm.selectGeminiWebAccount(acct1.accountKey)
+        #expect(vm.geminiWebQuota?.accountEmail == "secondary@gmail.com")
+        #expect(vm.geminiWebCostLedger.lastAccountKey == acct1.accountKey)
+        vm.selectGeminiWebAccount(acct0.accountKey)
+        #expect(vm.geminiWebQuota?.accountEmail == "primary@gmail.com")
+        #expect(vm.geminiWebCostLedger.lastAccountKey == acct0.accountKey)
+    }
 }
 
 

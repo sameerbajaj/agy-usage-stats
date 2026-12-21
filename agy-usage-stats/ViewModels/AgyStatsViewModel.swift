@@ -583,10 +583,16 @@ public final class AgyStatsViewModel {
         at now: Date = Date(),
         calendar: Calendar = .current
     ) -> Double {
-        var updated = geminiWebCostLedger
+        let key = quota.accountKey
+        let selectedKey = geminiWebQuota?.accountKey ?? key
+        var updated = geminiWebCostLedgersByKey[key] ?? (key == selectedKey ? geminiWebCostLedger : .empty)
         let delta = updated.recordSnapshot(quota, at: now, calendar: calendar)
-        geminiWebCostLedger = updated
-        GeminiWebQuotaService.saveCostLedger(updated, userDefaults: userDefaults)
+        geminiWebCostLedgersByKey[key] = updated
+        GeminiWebQuotaService.saveCostLedgersByAccount(geminiWebCostLedgersByKey, userDefaults: userDefaults)
+        if key == selectedKey {
+            geminiWebCostLedger = updated
+            GeminiWebQuotaService.saveCostLedger(updated, userDefaults: userDefaults)
+        }
         return delta
     }
 
@@ -594,11 +600,41 @@ public final class AgyStatsViewModel {
         var fresh = GeminiWebCostLedger.empty
         if let current = geminiWebQuota {
             _ = fresh.recordSnapshot(current, at: current.lastUpdated, recordSameDayFloor: false)
+            geminiWebCostLedgersByKey[current.accountKey] = fresh
+            GeminiWebQuotaService.saveCostLedgersByAccount(geminiWebCostLedgersByKey, userDefaults: userDefaults)
         }
         geminiWebCostLedger = fresh
         GeminiWebQuotaService.saveCostLedger(fresh, userDefaults: userDefaults)
     }
 
+    public func selectGeminiWebAccount(_ keyOrEmail: String) {
+        let clean = keyOrEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        selectedGeminiWebAccountEmail = clean
+        if let match = activeGeminiWebAccount(from: geminiWebAccounts) {
+            geminiWebQuota = match
+            let ledger = geminiWebCostLedgersByKey[match.accountKey] ?? .empty
+            geminiWebCostLedger = ledger
+            GeminiWebQuotaService.saveCostLedger(ledger, userDefaults: userDefaults)
+        }
+    }
+
+    private func activeGeminiWebAccount(from accounts: [GeminiWebQuotaInfo]) -> GeminiWebQuotaInfo? {
+        guard !accounts.isEmpty else { return nil }
+        let target = selectedGeminiWebAccountEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !target.isEmpty, let match = accounts.first(where: { $0.accountKey == target }) {
+            return match
+        }
+        return accounts.first
+    }
+
+    public var selectedGeminiWebAccountEmail: String {
+        didSet {
+            userDefaults.set(selectedGeminiWebAccountEmail, forKey: "agy_selectedGeminiWebAccountEmail")
+        }
+    }
+
+    public var geminiWebAccounts: [GeminiWebQuotaInfo] = []
+    private var geminiWebCostLedgersByKey: [String: GeminiWebCostLedger] = [:]
     public var geminiWebQuota: GeminiWebQuotaInfo? = nil
     public var geminiWebFetchStatus: GeminiWebFetchStatus = .idle
     public var isRefreshingGeminiWeb: Bool = false
@@ -1373,6 +1409,8 @@ public final class AgyStatsViewModel {
             self.geminiWebCustomDollarsPer1000Gxu = GeminiWebCostProfile.neonTask.defaultDollarsPer1000Gxu
         }
 
+        self.selectedGeminiWebAccountEmail = userDefaults.string(forKey: "agy_selectedGeminiWebAccountEmail") ?? ""
+        self.geminiWebCostLedgersByKey = GeminiWebQuotaService.loadCostLedgersByAccount(userDefaults: userDefaults)
         self.geminiWebCostLedger = GeminiWebQuotaService.loadCostLedger(userDefaults: userDefaults)
         
         let savedTheme = userDefaults.string(forKey: "agy_selectedTheme")
@@ -1486,11 +1524,19 @@ public final class AgyStatsViewModel {
             self.museQuota = persistedMuse
             self.museFetchStatus = .connected
         }
-        if let persistedGeminiWeb = GeminiWebQuotaService.loadPersistedQuota(userDefaults: userDefaults) {
-            self.geminiWebQuota = persistedGeminiWeb
-            self.geminiWebFetchStatus = .connected
-            if self.geminiWebCostLedger.sampleCount == 0 {
-                _ = self.recordGeminiWebQuotaSnapshot(persistedGeminiWeb, at: persistedGeminiWeb.lastUpdated)
+        let persistedGeminiAccounts = GeminiWebQuotaService.loadPersistedAccounts(userDefaults: userDefaults)
+        if !persistedGeminiAccounts.isEmpty {
+            self.geminiWebAccounts = persistedGeminiAccounts
+            if let active = self.activeGeminiWebAccount(from: persistedGeminiAccounts) {
+                self.geminiWebQuota = active
+                self.geminiWebFetchStatus = .connected
+                if let savedLedger = self.geminiWebCostLedgersByKey[active.accountKey] {
+                    self.geminiWebCostLedger = savedLedger
+                } else if self.geminiWebCostLedger.sampleCount == 0 {
+                    _ = self.recordGeminiWebQuotaSnapshot(active, at: active.lastUpdated)
+                } else {
+                    self.geminiWebCostLedgersByKey[active.accountKey] = self.geminiWebCostLedger
+                }
             }
         }
         reconcileDismissedConsumerEmails()
@@ -2390,7 +2436,7 @@ public final class AgyStatsViewModel {
         }
         guard enabled, !alreadyRunning else { return }
 
-        let result = await GeminiWebQuotaService.fetchUsage(
+        let result = await GeminiWebQuotaService.fetchAllAccounts(
             forceRefresh: forceRefresh,
             manualCookieHeader: manualCookie,
             userDefaults: userDefaults
@@ -2398,10 +2444,16 @@ public final class AgyStatsViewModel {
 
         await MainActor.run {
             self.lastGeminiWebRefreshAt = Date()
-            if let q = result.quota {
-                self.geminiWebQuota = q
+            if !result.accounts.isEmpty {
+                self.geminiWebAccounts = result.accounts
+                if let active = self.activeGeminiWebAccount(from: result.accounts) {
+                    self.geminiWebQuota = active
+                    self.geminiWebCostLedger = self.geminiWebCostLedgersByKey[active.accountKey] ?? .empty
+                }
                 if result.status == .connected {
-                    _ = self.recordGeminiWebQuotaSnapshot(q, at: q.lastUpdated)
+                    for acct in result.accounts {
+                        _ = self.recordGeminiWebQuotaSnapshot(acct, at: acct.lastUpdated)
+                    }
                 }
             }
             self.geminiWebFetchStatus = result.status

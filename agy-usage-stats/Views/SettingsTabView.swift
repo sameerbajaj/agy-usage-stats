@@ -825,6 +825,27 @@ struct SettingsTabView: View {
             .padding(.vertical, 8)
 
             if viewModel.showGeminiWebTracking {
+                if viewModel.geminiWebAccounts.count > 1 {
+                    settingsDivider
+                    settingsRow(
+                        "Primary Account",
+                        subtitle: "\(viewModel.geminiWebAccounts.count) signed-in accounts detected"
+                    ) {
+                        Picker("", selection: Binding(
+                            get: { viewModel.geminiWebQuota?.accountKey ?? viewModel.geminiWebAccounts.first?.accountKey ?? "" },
+                            set: { viewModel.selectGeminiWebAccount($0) }
+                        )) {
+                            ForEach(viewModel.geminiWebAccounts, id: \.accountKey) { acct in
+                                let suffix = acct.authUserIndex.map { " (u/\($0))" } ?? ""
+                                Text("\(acct.shortAccountLabel)\(suffix)").tag(acct.accountKey)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .controlSize(.small)
+                    }
+                }
+
                 settingsDivider
 
                 let isManual = !viewModel.geminiWebManualCookieHeader.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1013,10 +1034,12 @@ struct SettingsTabView: View {
     private var geminiWebStatusCaption: String {
         switch viewModel.geminiWebFetchStatus {
         case .connected:
+            let count = viewModel.geminiWebAccounts.count
+            let countPrefix = count > 1 ? "\(count) accounts · " : ""
             if let gw = viewModel.geminiWebQuota?.normalizedForCurrentTime(), let cd = gw.primaryWindow?.compactCountdown() {
-                return "Connected · resets in \(cd)"
+                return "\(countPrefix)Connected · resets in \(cd)"
             }
-            return "Connected to gemini.google.com"
+            return "\(countPrefix)Connected to gemini.google.com"
         case .loading:
             return "Syncing latest usage…"
         case .idle:

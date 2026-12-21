@@ -23,6 +23,16 @@ nonisolated public enum GeminiWebQuotaService {
         }
     }
 
+    public struct MultiFetchResult: Equatable, Sendable {
+        public let accounts: [GeminiWebQuotaInfo]
+        public let status: GeminiWebFetchStatus
+
+        public init(accounts: [GeminiWebQuotaInfo], status: GeminiWebFetchStatus) {
+            self.accounts = accounts
+            self.status = status
+        }
+    }
+
     public struct PageTokens: Equatable, Sendable {
         public let snlm0e: String
         public let buildLabel: String?
@@ -76,7 +86,7 @@ nonisolated public enum GeminiWebQuotaService {
     }
 
     private struct CachedFetch {
-        let result: FetchResult
+        let result: MultiFetchResult
         let timestamp: Date
     }
 
@@ -125,11 +135,14 @@ nonisolated public enum GeminiWebQuotaService {
     private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 
     private static let persistedQuotaDefaultsKey = "agy_lastKnownGeminiWebQuota"
+    private static let persistedAccountsDefaultsKey = "agy_lastKnownGeminiWebAccounts"
     private static let querySignatureDefaultsKey = "agy_geminiWebQuerySignature"
     private static let browserStoreDefaultsKey = "agy_geminiWebBrowserStore"
     private static let persistedCostLedgerDefaultsKey = "agy_geminiWebCostLedger"
+    private static let persistedCostLedgersByKeyDefaultsKey = "agy_geminiWebCostLedgersByEmail"
 
     private static let fetchCacheTTL: TimeInterval = 60.0
+    private static let negativeFetchCacheTTL: TimeInterval = 15.0
     private static let autoCookieCacheTTL: TimeInterval = 1800.0 // 30 minutes
     private static let pageTokensCacheTTL: TimeInterval = 900.0  // 15 minutes
 
@@ -332,6 +345,34 @@ nonisolated public enum GeminiWebQuotaService {
         return false
     }
 
+    public static func authUserPrefix(_ index: Int?) -> String {
+        guard let index, index >= 0 else { return "" }
+        return "/u/\(index)"
+    }
+
+    public static func savePersistedAccounts(_ accounts: [GeminiWebQuotaInfo], userDefaults: UserDefaults = defaultStore) {
+        let sorted = accounts.sorted { ($0.authUserIndex ?? 0) < ($1.authUserIndex ?? 0) }
+        if let first = sorted.first {
+            savePersistedQuota(first, userDefaults: userDefaults)
+        }
+        if let data = try? JSONEncoder().encode(sorted) {
+            userDefaults.set(data, forKey: persistedAccountsDefaultsKey)
+        }
+    }
+
+    public static func loadPersistedAccounts(userDefaults: UserDefaults = defaultStore, now: Date = Date()) -> [GeminiWebQuotaInfo] {
+        if let data = userDefaults.data(forKey: persistedAccountsDefaultsKey),
+           let decoded = try? JSONDecoder().decode([GeminiWebQuotaInfo].self, from: data),
+           !decoded.isEmpty {
+            return decoded.map { $0.normalizedForCurrentTime(now: now) }
+                .sorted { ($0.authUserIndex ?? 0) < ($1.authUserIndex ?? 0) }
+        }
+        if let single = loadPersistedQuota(userDefaults: userDefaults, now: now) {
+            return [single]
+        }
+        return []
+    }
+
     public static func saveCostLedger(_ ledger: GeminiWebCostLedger, userDefaults: UserDefaults = defaultStore) {
         if let data = try? JSONEncoder().encode(ledger) {
             userDefaults.set(data, forKey: persistedCostLedgerDefaultsKey)
@@ -344,6 +385,25 @@ nonisolated public enum GeminiWebQuotaService {
             return .empty
         }
         return decoded
+    }
+
+    public static func saveCostLedgersByAccount(_ ledgers: [String: GeminiWebCostLedger], userDefaults: UserDefaults = defaultStore) {
+        if let data = try? JSONEncoder().encode(ledgers) {
+            userDefaults.set(data, forKey: persistedCostLedgersByKeyDefaultsKey)
+        }
+    }
+
+    public static func loadCostLedgersByAccount(userDefaults: UserDefaults = defaultStore) -> [String: GeminiWebCostLedger] {
+        if let data = userDefaults.data(forKey: persistedCostLedgersByKeyDefaultsKey),
+           let decoded = try? JSONDecoder().decode([String: GeminiWebCostLedger].self, from: data) {
+            return decoded
+        }
+        // Seamless one-time migration from the legacy single-account ledger key.
+        let legacy = loadCostLedger(userDefaults: userDefaults)
+        if legacy.sampleCount > 0, let key = legacy.lastAccountKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty {
+            return [key: legacy]
+        }
+        return [:]
     }
 
     public static func clearCostLedger(userDefaults: UserDefaults = defaultStore) {
@@ -468,51 +528,57 @@ nonisolated public enum GeminiWebQuotaService {
         manualCookieHeader: String? = nil,
         userDefaults: UserDefaults = defaultStore
     ) async -> FetchResult {
+        let multi = await fetchAllAccounts(
+            forceRefresh: forceRefresh,
+            manualCookieHeader: manualCookieHeader,
+            userDefaults: userDefaults
+        )
+        return FetchResult(quota: multi.accounts.first, status: multi.status)
+    }
+
+    /// Discovers and fetches every signed-in Google multi-login slot (`/u/0`, `/u/1`, ...)
+    /// that exposes Gemini Web usage limits (`canSeeUsageLimits == true`).
+    public static func fetchAllAccounts(
+        forceRefresh: Bool = false,
+        manualCookieHeader: String? = nil,
+        maxAuthUsers: Int = 5,
+        userDefaults: UserDefaults = defaultStore
+    ) async -> MultiFetchResult {
         let now = Date()
         if !forceRefresh {
-            let cached = lock.withLock { () -> FetchResult? in
-                guard let entry = cachedFetch, now.timeIntervalSince(entry.timestamp) < fetchCacheTTL else {
-                    return nil
-                }
+            let cached = lock.withLock { () -> MultiFetchResult? in
+                guard let entry = cachedFetch else { return nil }
+                let ttl: TimeInterval = (entry.result.status == .connected) ? fetchCacheTTL : negativeFetchCacheTTL
+                guard now.timeIntervalSince(entry.timestamp) < ttl else { return nil }
                 return entry.result
             }
             if let cached {
-                if let q = cached.quota {
-                    return FetchResult(quota: q.normalizedForCurrentTime(now: now), status: cached.status)
-                }
-                return cached
+                return MultiFetchResult(
+                    accounts: cached.accounts.map { $0.normalizedForCurrentTime(now: now) },
+                    status: cached.status
+                )
             }
         }
 
-        let persistedFallback = loadPersistedQuota(userDefaults: userDefaults, now: now)
+        let persistedFallback = loadPersistedAccounts(userDefaults: userDefaults, now: now)
 
         if let manual = normalizeManualCookieHeader(manualCookieHeader) {
-            let outcome = await executeQuotaFetch(
+            let res = await fetchAllAuthUsers(
                 cookie: manual,
-                forceTokenRefresh: forceRefresh,
-                persistedEmail: persistedFallback?.accountEmail,
+                maxAuthUsers: maxAuthUsers,
+                persistedFallback: persistedFallback,
                 userDefaults: userDefaults
             )
-            let res: FetchResult
-            switch outcome {
-            case .success(let quota):
-                savePersistedQuota(quota, userDefaults: userDefaults)
-                res = FetchResult(quota: quota, status: .connected)
-            case .signedOut:
-                lock.withLock {
-                    cachedPageTokens = nil
-                    cachedXsrfToken = nil
-                }
-                res = FetchResult(quota: persistedFallback, status: .sessionExpired(sessionExpiredMessage))
-            case .failure(let message):
-                res = FetchResult(quota: persistedFallback, status: .error(message))
+            if !res.accounts.isEmpty && res.status == .connected {
+                savePersistedAccounts(res.accounts, userDefaults: userDefaults)
             }
             cacheResult(res, at: Date())
             return res
         }
 
-        let res = await fetchUsageUsingBrowserSession(
+        let res = await fetchAllAccountsUsingBrowserSession(
             forceRefresh: forceRefresh,
+            maxAuthUsers: maxAuthUsers,
             persistedFallback: persistedFallback,
             userDefaults: userDefaults,
             now: now
@@ -527,17 +593,18 @@ nonisolated public enum GeminiWebQuotaService {
     /// Automatic browser-session path. Cookies are always resolved from ONE browser profile store at a time
     /// (`agentcookie cookies --store <browser/profile>`), because the default union across Brave/Chrome/Ardia
     /// profiles mixes incompatible Google sessions and makes gemini.google.com reject the request.
-    private static func fetchUsageUsingBrowserSession(
+    private static func fetchAllAccountsUsingBrowserSession(
         forceRefresh: Bool,
-        persistedFallback: GeminiWebQuotaInfo?,
+        maxAuthUsers: Int,
+        persistedFallback: [GeminiWebQuotaInfo],
         userDefaults: UserDefaults,
         now: Date
-    ) async -> FetchResult {
+    ) async -> MultiFetchResult {
         var triedHeaders: Set<String> = []
         var sawAnyCookie = false
         var sawSignedOut = false
 
-        // Warm path: reuse the last working cookie (and cached tokens) without touching agentcookie.
+        // Warm path: reuse the last working cookie without touching agentcookie.
         if !forceRefresh {
             let cached = lock.withLock { () -> CachedCookie? in
                 guard let entry = cachedAutoCookie,
@@ -547,19 +614,19 @@ nonisolated public enum GeminiWebQuotaService {
                 return entry
             }
             if let cached {
-                let outcome = await executeQuotaFetch(
+                let res = await fetchAllAuthUsers(
                     cookie: cached.header,
-                    forceTokenRefresh: false,
-                    persistedEmail: persistedFallback?.accountEmail,
+                    maxAuthUsers: maxAuthUsers,
+                    persistedFallback: persistedFallback,
                     userDefaults: userDefaults
                 )
-                switch outcome {
-                case .success(let quota):
-                    savePersistedQuota(quota, userDefaults: userDefaults)
-                    return FetchResult(quota: quota, status: .connected)
-                case .failure(let message):
-                    return FetchResult(quota: persistedFallback, status: .error(message))
-                case .signedOut:
+                switch res.status {
+                case .connected:
+                    savePersistedAccounts(res.accounts, userDefaults: userDefaults)
+                    return res
+                case .error:
+                    return res
+                case .sessionExpired, .missingSession, .idle, .loading:
                     lock.withLock {
                         cachedPageTokens = nil
                         cachedXsrfToken = nil
@@ -574,7 +641,7 @@ nonisolated public enum GeminiWebQuotaService {
         }
 
         guard let executable = findAgentCookieBinary() else {
-            return FetchResult(quota: persistedFallback, status: .missingSession(missingSessionMessage))
+            return MultiFetchResult(accounts: persistedFallback, status: .missingSession(missingSessionMessage))
         }
 
         let persistedStore = loadBrowserStore(userDefaults: userDefaults)
@@ -606,27 +673,27 @@ nonisolated public enum GeminiWebQuotaService {
                 cachedAccountEmail = nil
             }
 
-            let storePersistedEmail = (candidateStore == nil || candidateStore == persistedStore)
-                ? persistedFallback?.accountEmail
-                : nil
-            let outcome = await executeQuotaFetch(
+            let storeFallback = (candidateStore == nil || candidateStore == persistedStore)
+                ? persistedFallback
+                : []
+            let res = await fetchAllAuthUsers(
                 cookie: header,
-                forceTokenRefresh: true,
-                persistedEmail: storePersistedEmail,
+                maxAuthUsers: maxAuthUsers,
+                persistedFallback: storeFallback,
                 userDefaults: userDefaults
             )
-            switch outcome {
-            case .success(let quota):
+            switch res.status {
+            case .connected:
                 lock.withLock {
                     cachedAutoCookie = CachedCookie(header: header, store: candidateStore, timestamp: Date())
                 }
                 if let candidateStore {
                     saveBrowserStore(candidateStore, userDefaults: userDefaults)
                 }
-                savePersistedQuota(quota, userDefaults: userDefaults)
-                return FetchResult(quota: quota, status: .connected)
+                savePersistedAccounts(res.accounts, userDefaults: userDefaults)
+                return res
 
-            case .signedOut:
+            case .sessionExpired, .missingSession:
                 sawSignedOut = true
                 lock.withLock {
                     cachedPageTokens = nil
@@ -635,19 +702,121 @@ nonisolated public enum GeminiWebQuotaService {
                 }
                 continue
 
-            case .failure(let message):
-                return FetchResult(quota: persistedFallback, status: .error(message))
+            case .error(let message):
+                return MultiFetchResult(accounts: persistedFallback, status: .error(message))
+
+            case .idle, .loading:
+                continue
             }
         }
 
         if sawSignedOut || sawAnyCookie {
-            return FetchResult(quota: persistedFallback, status: .sessionExpired(sessionExpiredMessage))
+            return MultiFetchResult(accounts: persistedFallback, status: .sessionExpired(sessionExpiredMessage))
         }
-        return FetchResult(quota: persistedFallback, status: .missingSession(missingSessionMessage))
+        return MultiFetchResult(accounts: persistedFallback, status: .missingSession(missingSessionMessage))
+    }
+
+    /// Probes `/u/0`, `/u/1`, ... sequentially inside a single browser store's cookie header.
+    /// Stops as soon as Google wraps around (duplicate email) or returns signed-out.
+    private static func fetchAllAuthUsers(
+        cookie: String,
+        maxAuthUsers: Int,
+        persistedFallback: [GeminiWebQuotaInfo],
+        userDefaults: UserDefaults
+    ) async -> MultiFetchResult {
+        var discovered: [GeminiWebQuotaInfo] = []
+        var seenEmails: Set<String> = []
+        var sawAnyValidSession = false
+        var firstError: String? = nil
+        var firstUnavailable: String? = nil
+
+        let limit = max(1, min(maxAuthUsers, 8))
+        for idx in 0..<limit {
+            let tokenResult = await fetchPageTokens(cookie: cookie, authUserIndex: idx)
+            guard case .tokens(let tokens, let html) = tokenResult else {
+                switch tokenResult {
+                case .signedOut:
+                    if idx == 0 && !sawAnyValidSession {
+                        return MultiFetchResult(accounts: persistedFallback, status: .sessionExpired(sessionExpiredMessage))
+                    }
+                case .error(let msg):
+                    if firstError == nil { firstError = msg }
+                    if idx == 0 && !sawAnyValidSession {
+                        return MultiFetchResult(accounts: persistedFallback, status: .error(msg))
+                    }
+                case .tokens:
+                    break
+                }
+                break
+            }
+
+            let emailKey = tokens.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let emailKey, !emailKey.isEmpty {
+                // Google redirects out-of-range `/u/N/usage` back to `/u/0/usage`, yielding a duplicate email.
+                if !seenEmails.insert(emailKey).inserted {
+                    break
+                }
+            }
+            sawAnyValidSession = true
+
+            if idx == 0 {
+                let stamp = Date()
+                lock.withLock {
+                    cachedPageTokens = CachedTokens(tokens: tokens, timestamp: stamp)
+                    cachedXsrfToken = CachedXsrf(token: tokens.snlm0e, timestamp: stamp)
+                    if let email = tokens.accountEmail {
+                        cachedAccountEmail = email
+                    }
+                }
+            }
+
+            let outcome = await executeQuotaFetch(
+                cookie: cookie,
+                forceTokenRefresh: false,
+                persistedEmail: tokens.accountEmail,
+                prefetchedTokens: tokens,
+                prefetchedHTML: html,
+                authUserIndex: idx,
+                userDefaults: userDefaults
+            )
+            switch outcome {
+            case .success(let quota):
+                discovered.append(quota.withAuthUserIndex(idx))
+            case .unavailable(let msg):
+                if firstUnavailable == nil { firstUnavailable = msg }
+                continue
+            case .signedOut:
+                if idx == 0 && discovered.isEmpty {
+                    return MultiFetchResult(accounts: persistedFallback, status: .sessionExpired(sessionExpiredMessage))
+                }
+                if !discovered.isEmpty {
+                    return MultiFetchResult(accounts: discovered, status: .connected)
+                }
+                return MultiFetchResult(accounts: persistedFallback, status: .sessionExpired(sessionExpiredMessage))
+            case .failure(let msg):
+                if firstError == nil { firstError = msg }
+                continue
+            }
+        }
+
+        if !discovered.isEmpty {
+            return MultiFetchResult(accounts: discovered, status: .connected)
+        }
+        if let firstError {
+            return MultiFetchResult(accounts: persistedFallback, status: .error(firstError))
+        }
+        if let firstUnavailable {
+            return MultiFetchResult(accounts: persistedFallback, status: .error(firstUnavailable))
+        }
+        if sawAnyValidSession {
+            return MultiFetchResult(accounts: persistedFallback, status: .error("No Gemini Web accounts with usage limits were found."))
+        }
+        return MultiFetchResult(accounts: persistedFallback, status: .sessionExpired(sessionExpiredMessage))
     }
 
     private enum InternalOutcome {
         case success(GeminiWebQuotaInfo)
+        case unavailable(String)
         case signedOut
         case failure(String)
     }
@@ -662,14 +831,17 @@ nonisolated public enum GeminiWebQuotaService {
         cookie: String,
         forceTokenRefresh: Bool,
         persistedEmail: String?,
+        prefetchedTokens: PageTokens? = nil,
+        prefetchedHTML: String? = nil,
+        authUserIndex: Int? = nil,
         userDefaults: UserDefaults
     ) async -> InternalOutcome {
-        var xsrfToken: String? = nil
-        var accountEmail: String? = lock.withLock { cachedAccountEmail } ?? persistedEmail
-        var pageTokens: PageTokens? = nil
-        var pageHTML: String? = nil
+        var xsrfToken: String? = prefetchedTokens?.snlm0e
+        var accountEmail: String? = prefetchedTokens?.accountEmail ?? lock.withLock { cachedAccountEmail } ?? persistedEmail
+        var pageTokens: PageTokens? = prefetchedTokens
+        var pageHTML: String? = prefetchedHTML
 
-        if !forceTokenRefresh {
+        if prefetchedTokens == nil && !forceTokenRefresh {
             let cached = lock.withLock { () -> (xsrf: String?, tokens: PageTokens?) in
                 let now = Date()
                 let x = cachedXsrfToken.flatMap { now.timeIntervalSince($0.timestamp) < pageTokensCacheTTL ? $0.token : nil }
@@ -686,7 +858,7 @@ nonisolated public enum GeminiWebQuotaService {
         // If we need email metadata (first sync) or forced token refresh, load /usage once
         // to capture SNlM0e + oPEP7c email + HTML (for potential querySignature rediscovery).
         if xsrfToken == nil && (forceTokenRefresh || accountEmail == nil) {
-            switch await fetchPageTokens(cookie: cookie) {
+            switch await fetchPageTokens(cookie: cookie, authUserIndex: authUserIndex) {
             case .tokens(let fresh, let html):
                 pageTokens = fresh
                 pageHTML = html
@@ -694,12 +866,14 @@ nonisolated public enum GeminiWebQuotaService {
                 if let email = fresh.accountEmail {
                     accountEmail = email
                 }
-                let stamp = Date()
-                lock.withLock {
-                    cachedPageTokens = CachedTokens(tokens: fresh, timestamp: stamp)
-                    cachedXsrfToken = CachedXsrf(token: fresh.snlm0e, timestamp: stamp)
-                    if let email = fresh.accountEmail {
-                        cachedAccountEmail = email
+                if authUserIndex == nil || authUserIndex == 0 {
+                    let stamp = Date()
+                    lock.withLock {
+                        cachedPageTokens = CachedTokens(tokens: fresh, timestamp: stamp)
+                        cachedXsrfToken = CachedXsrf(token: fresh.snlm0e, timestamp: stamp)
+                        if let email = fresh.accountEmail {
+                            cachedAccountEmail = email
+                        }
                     }
                 }
             case .signedOut:
@@ -708,11 +882,13 @@ nonisolated public enum GeminiWebQuotaService {
                 return .failure(msg)
             }
         } else if xsrfToken == nil {
-            switch await fetchXsrfToken(cookie: cookie) {
+            switch await fetchXsrfToken(cookie: cookie, authUserIndex: authUserIndex) {
             case .token(let freshXsrf):
                 xsrfToken = freshXsrf
-                lock.withLock {
-                    cachedXsrfToken = CachedXsrf(token: freshXsrf, timestamp: Date())
+                if authUserIndex == nil || authUserIndex == 0 {
+                    lock.withLock {
+                        cachedXsrfToken = CachedXsrf(token: freshXsrf, timestamp: Date())
+                    }
                 }
             case .signedOut:
                 return .signedOut
@@ -735,7 +911,8 @@ nonisolated public enum GeminiWebQuotaService {
             guard let resp = await postGraphQLUsageQuery(
                 cookie: cookie,
                 xsrfToken: activeXsrf,
-                querySignature: querySignature
+                querySignature: querySignature,
+                authUserIndex: authUserIndex
             ) else {
                 graphQLFailureMessage = "Could not reach gemini.google.com."
                 break
@@ -747,15 +924,19 @@ nonisolated public enum GeminiWebQuotaService {
 
             if resp.status == 400 && !attemptedXsrfRetry {
                 attemptedXsrfRetry = true
-                lock.withLock {
-                    cachedXsrfToken = nil
-                    cachedPageTokens = nil
+                if authUserIndex == nil || authUserIndex == 0 {
+                    lock.withLock {
+                        cachedXsrfToken = nil
+                        cachedPageTokens = nil
+                    }
                 }
-                switch await fetchXsrfToken(cookie: cookie) {
+                switch await fetchXsrfToken(cookie: cookie, authUserIndex: authUserIndex) {
                 case .token(let freshXsrf):
                     activeXsrf = freshXsrf
-                    lock.withLock {
-                        cachedXsrfToken = CachedXsrf(token: freshXsrf, timestamp: Date())
+                    if authUserIndex == nil || authUserIndex == 0 {
+                        lock.withLock {
+                            cachedXsrfToken = CachedXsrf(token: freshXsrf, timestamp: Date())
+                        }
                     }
                     continue graphQLLoop
                 case .signedOut:
@@ -790,7 +971,7 @@ nonisolated public enum GeminiWebQuotaService {
             switch parseGraphQLUsageResponse(resp.body, accountEmail: accountEmail, now: parseNow) {
             case .quota(let parsed):
                 saveQuerySignature(querySignature, userDefaults: userDefaults)
-                return .success(parsed)
+                return .success(parsed.withAuthUserIndex(authUserIndex))
 
             case .signedOut:
                 return .signedOut
@@ -814,8 +995,7 @@ nonisolated public enum GeminiWebQuotaService {
                 break graphQLLoop
 
             case .unavailable(let msg):
-                graphQLFailureMessage = msg
-                break graphQLLoop
+                return .unavailable(msg)
 
             case .invalidFormat:
                 graphQLFailureMessage = "Unexpected gemini.google.com usage response format."
@@ -825,18 +1005,20 @@ nonisolated public enum GeminiWebQuotaService {
 
         // Secondary fallback: batchexecute CheckGeminiQuota (`qpEbW`)
         if pageTokens == nil {
-            switch await fetchPageTokens(cookie: cookie) {
+            switch await fetchPageTokens(cookie: cookie, authUserIndex: authUserIndex) {
             case .tokens(let fresh, _):
                 pageTokens = fresh
                 if let email = fresh.accountEmail {
                     accountEmail = email
                 }
-                let stamp = Date()
-                lock.withLock {
-                    cachedPageTokens = CachedTokens(tokens: fresh, timestamp: stamp)
-                    cachedXsrfToken = CachedXsrf(token: fresh.snlm0e, timestamp: stamp)
-                    if let email = fresh.accountEmail {
-                        cachedAccountEmail = email
+                if authUserIndex == nil || authUserIndex == 0 {
+                    let stamp = Date()
+                    lock.withLock {
+                        cachedPageTokens = CachedTokens(tokens: fresh, timestamp: stamp)
+                        cachedXsrfToken = CachedXsrf(token: fresh.snlm0e, timestamp: stamp)
+                        if let email = fresh.accountEmail {
+                            cachedAccountEmail = email
+                        }
                     }
                 }
             case .signedOut:
@@ -849,7 +1031,12 @@ nonisolated public enum GeminiWebQuotaService {
         if let activeTokens = pageTokens {
             let innerPayloads = ["[[[1,2]]]", "[]"]
             for payload in innerPayloads {
-                guard let resp = await postBatchExecute(cookie: cookie, tokens: activeTokens, innerPayload: payload) else {
+                guard let resp = await postBatchExecute(
+                    cookie: cookie,
+                    tokens: activeTokens,
+                    innerPayload: payload,
+                    authUserIndex: authUserIndex
+                ) else {
                     continue
                 }
                 if isSignedOut(resp) {
@@ -862,7 +1049,7 @@ nonisolated public enum GeminiWebQuotaService {
                     planName: activeTokens.planName,
                     now: Date()
                    ) {
-                    return .success(parsed)
+                    return .success(parsed.withAuthUserIndex(authUserIndex))
                 }
             }
         }
@@ -870,7 +1057,7 @@ nonisolated public enum GeminiWebQuotaService {
         return .failure(graphQLFailureMessage ?? "Could not read Gemini Web usage limits.")
     }
 
-    private static func cacheResult(_ result: FetchResult, at date: Date) {
+    private static func cacheResult(_ result: MultiFetchResult, at date: Date) {
         lock.withLock {
             cachedFetch = CachedFetch(result: result, timestamp: date)
         }
@@ -910,8 +1097,9 @@ nonisolated public enum GeminiWebQuotaService {
         case error(String)
     }
 
-    private static func fetchXsrfToken(cookie: String) async -> XsrfResult {
-        let urlString = "\(origin)/_/BardChatUi/graphql/xsrfToken"
+    private static func fetchXsrfToken(cookie: String, authUserIndex: Int? = nil) async -> XsrfResult {
+        let prefix = authUserPrefix(authUserIndex)
+        let urlString = "\(origin)\(prefix)/_/BardChatUi/graphql/xsrfToken"
         guard let url = URL(string: urlString) else {
             return .error("Invalid Gemini Web URL.")
         }
@@ -920,7 +1108,7 @@ nonisolated public enum GeminiWebQuotaService {
         req.setValue(cookie, forHTTPHeaderField: "Cookie")
         req.setValue("text/plain", forHTTPHeaderField: "Accept")
         req.setValue("1", forHTTPHeaderField: "X-Same-Domain")
-        req.setValue("\(origin)/usage", forHTTPHeaderField: "Referer")
+        req.setValue("\(origin)\(prefix)/usage", forHTTPHeaderField: "Referer")
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
 
         guard let resp = await executeRequest(req) else {
@@ -939,12 +1127,15 @@ nonisolated public enum GeminiWebQuotaService {
         return .error("gemini.google.com returned HTTP \(resp.status).")
     }
 
-    private static func fetchPageTokens(cookie: String) async -> TokenDiscoveryResult {
+    private static func fetchPageTokens(cookie: String, authUserIndex: Int? = nil) async -> TokenDiscoveryResult {
         var sawNetworkError = false
         var lastHttpStatus: Int? = nil
         var sawSignedOutHtml = false
 
-        for path in ["/usage", "/app"] {
+        let prefix = authUserPrefix(authUserIndex)
+        let paths = (authUserIndex ?? 0) > 0 ? ["\(prefix)/usage"] : ["\(prefix)/usage", "\(prefix)/app"]
+
+        for path in paths {
             guard let resp = await getURL("\(origin)\(path)", cookie: cookie) else {
                 sawNetworkError = true
                 continue
@@ -1060,9 +1251,11 @@ nonisolated public enum GeminiWebQuotaService {
     private static func postGraphQLUsageQuery(
         cookie: String,
         xsrfToken: String,
-        querySignature: String
+        querySignature: String,
+        authUserIndex: Int? = nil
     ) async -> HTTPResult? {
-        guard let url = URL(string: "\(origin)/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery") else {
+        let prefix = authUserPrefix(authUserIndex)
+        guard let url = URL(string: "\(origin)\(prefix)/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery") else {
             return nil
         }
 
@@ -1086,7 +1279,7 @@ nonisolated public enum GeminiWebQuotaService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(xsrfToken, forHTTPHeaderField: "X-Framework-XSRF-Token")
         req.setValue(origin, forHTTPHeaderField: "Origin")
-        req.setValue("\(origin)/usage", forHTTPHeaderField: "Referer")
+        req.setValue("\(origin)\(prefix)/usage", forHTTPHeaderField: "Referer")
         req.setValue("1", forHTTPHeaderField: "X-Same-Domain")
         req.setValue("same-origin", forHTTPHeaderField: "Sec-Fetch-Site")
         req.setValue("cors", forHTTPHeaderField: "Sec-Fetch-Mode")
@@ -1098,12 +1291,14 @@ nonisolated public enum GeminiWebQuotaService {
     private static func postBatchExecute(
         cookie: String,
         tokens: PageTokens,
-        innerPayload: String
+        innerPayload: String,
+        authUserIndex: Int? = nil
     ) async -> HTTPResult? {
-        var components = URLComponents(string: "\(origin)/_/BardChatUi/data/batchexecute")
+        let prefix = authUserPrefix(authUserIndex)
+        var components = URLComponents(string: "\(origin)\(prefix)/_/BardChatUi/data/batchexecute")
         var queryItems: [URLQueryItem] = [
             URLQueryItem(name: "rpcids", value: rpcId),
-            URLQueryItem(name: "source-path", value: "/usage"),
+            URLQueryItem(name: "source-path", value: "\(prefix)/usage"),
             URLQueryItem(name: "hl", value: "en"),
             URLQueryItem(name: "rt", value: "c")
         ]

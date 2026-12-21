@@ -1639,7 +1639,8 @@ public struct OverviewTabView: View {
                 Spacer(minLength: 4)
 
                 Button {
-                    if let url = URL(string: "https://gemini.google.com/usage") {
+                    let targetURL = quota?.usageURL ?? "https://gemini.google.com/usage"
+                    if let url = URL(string: targetURL) {
                         openURL(url)
                     }
                 } label: {
@@ -1662,6 +1663,51 @@ public struct OverviewTabView: View {
             .padding(.vertical, 9)
 
             Rectangle().fill(theme.divider).frame(height: 1)
+
+            if viewModel.geminiWebAccounts.count > 1 {
+                HStack(spacing: 4) {
+                    ForEach(viewModel.geminiWebAccounts, id: \.accountKey) { acct in
+                        let isSelected = acct.accountKey == quota?.accountKey
+                        let primaryRem = acct.primaryWindow.map { QuotaPacing.formatSmartPercent($0.remainingPercent) }
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                selectedGeminiWebDayKey = nil
+                                viewModel.selectGeminiWebAccount(acct.accountKey)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(acct.shortAccountLabel)
+                                    .font(.system(size: 9.5, weight: isSelected ? .bold : .medium, design: .rounded))
+                                    .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
+                                    .lineLimit(1)
+                                if let primaryRem {
+                                    Text(primaryRem)
+                                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(isSelected ? geminiAccent : theme.textTertiary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(isSelected ? geminiAccent.opacity(0.14) : Color.clear)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(isSelected ? geminiAccent.opacity(0.45) : theme.cardStroke.opacity(0.45), lineWidth: 0.6)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                        .help(acct.accountEmail ?? "u/\(acct.authUserIndex ?? 0)")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+
+                Rectangle().fill(theme.divider).frame(height: 1)
+            }
 
             if let quota, (quota.fiveHour != nil || quota.weekly != nil) {
                 if let fiveHour = quota.fiveHour {

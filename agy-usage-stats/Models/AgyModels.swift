@@ -1453,19 +1453,51 @@ nonisolated public struct GeminiWebQuotaInfo: Codable, Equatable, Hashable, Send
     public let fiveHour: GeminiWebWindowQuota?
     public let weekly: GeminiWebWindowQuota?
     public let lastUpdated: Date
+    public let authUserIndex: Int?
 
     public init(
         accountEmail: String? = nil,
         planName: String = "Gemini Web",
         fiveHour: GeminiWebWindowQuota? = nil,
         weekly: GeminiWebWindowQuota? = nil,
-        lastUpdated: Date = Date()
+        lastUpdated: Date = Date(),
+        authUserIndex: Int? = nil
     ) {
         self.accountEmail = accountEmail
         self.planName = planName
         self.fiveHour = fiveHour
         self.weekly = weekly
         self.lastUpdated = lastUpdated
+        self.authUserIndex = authUserIndex
+    }
+
+    public var accountKey: String {
+        if let clean = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !clean.isEmpty {
+            return clean
+        }
+        return "u/\(authUserIndex ?? 0)"
+    }
+
+    public var shortAccountLabel: String {
+        if let clean = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+            let local = clean.split(separator: "@", maxSplits: 1).first.map(String.init) ?? clean
+            if local.count <= 14 {
+                return local
+            }
+            return String(local.prefix(13)) + "…"
+        }
+        if let idx = authUserIndex {
+            return "u/\(idx)"
+        }
+        return "Web"
+    }
+
+    public var usageURL: String {
+        if let idx = authUserIndex, idx >= 0 {
+            return "https://gemini.google.com/u/\(idx)/usage"
+        }
+        return "https://gemini.google.com/usage"
     }
 
     /// Returns the tighter (higher percentUsed) of the 5-hour and weekly windows, matching Gemini's own badge.
@@ -1498,7 +1530,19 @@ nonisolated public struct GeminiWebQuotaInfo: Codable, Equatable, Hashable, Send
             planName: planName,
             fiveHour: fiveHour?.normalizedForCurrentTime(now: now),
             weekly: weekly?.normalizedForCurrentTime(now: now),
-            lastUpdated: lastUpdated
+            lastUpdated: lastUpdated,
+            authUserIndex: authUserIndex
+        )
+    }
+
+    public func withAuthUserIndex(_ index: Int?) -> GeminiWebQuotaInfo {
+        GeminiWebQuotaInfo(
+            accountEmail: accountEmail,
+            planName: planName,
+            fiveHour: fiveHour,
+            weekly: weekly,
+            lastUpdated: lastUpdated,
+            authUserIndex: index
         )
     }
 }
