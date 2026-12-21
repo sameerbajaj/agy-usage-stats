@@ -246,6 +246,8 @@ public actor AgyQuotaService {
     }
 
     private static var lastActivePort: Int? = nil
+    private static var lastWorkingSchemeByPort: [Int: String] = [:]
+    private static var preferredLocalScheme: String = "http"
     private static var cachedQuota: CachedQuota? = nil
     private static var cachedDetectedPorts: CachedPorts? = nil
     private static var bucketResetObservations: [String: ResetTimeObservation] = [:]
@@ -614,6 +616,7 @@ public actor AgyQuotaService {
             cachedDetectedPorts = nil
             if clearActivePort {
                 lastActivePort = nil
+                lastWorkingSchemeByPort.removeAll()
             }
         }
     }
@@ -1047,15 +1050,58 @@ public actor AgyQuotaService {
         }
     }
 
-    private static func fetchFromPort(_ port: Int) async -> AgyQuotaInfo? {
+    /// Orders local Connect API URL schemes for a port, preferring the last working scheme
+    /// (for that port, then globally) with immediate fallback to the alternate scheme so both
+    /// HTTP (current `agy` builds) and HTTPS (older `agy` builds) work seamlessly.
+    public static func orderedSchemes(
+        forPort port: Int,
+        preferred: String = "http",
+        portSchemes: [Int: String] = [:]
+    ) -> [String] {
+        let primary = portSchemes[port] ?? preferred
+        if primary == "https" {
+            return ["https", "http"]
+        }
+        return ["http", "https"]
+    }
 
-        // 1. Prepare RetrieveUserQuotaSummary
-        guard let summaryUrl = URL(string: "https://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"),
-              let statusUrl = URL(string: "https://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/GetUserStatus") else {
-            return nil
+    private static func fetchFromPort(_ port: Int) async -> AgyQuotaInfo? {
+        let csrfToken = extractCsrfToken(forPort: port) ?? getCsrfToken()
+        let schemes = quotaLock.withLock {
+            orderedSchemes(
+                forPort: port,
+                preferred: preferredLocalScheme,
+                portSchemes: lastWorkingSchemeByPort
+            )
         }
 
-        let csrfToken = extractCsrfToken(forPort: port) ?? getCsrfToken()
+        for scheme in schemes {
+            let outcome = await fetchFromPort(port, scheme: scheme, csrfToken: csrfToken)
+            if let info = outcome.info {
+                quotaLock.withLock {
+                    lastWorkingSchemeByPort[port] = scheme
+                    preferredLocalScheme = scheme
+                }
+                return info
+            }
+            if !outcome.transportFailed {
+                // Server spoke this scheme (e.g. valid JSON with no usable payload), no need to retry alternate scheme.
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private static func fetchFromPort(
+        _ port: Int,
+        scheme: String,
+        csrfToken: String?
+    ) async -> (info: AgyQuotaInfo?, transportFailed: Bool) {
+        // 1. Prepare RetrieveUserQuotaSummary
+        guard let summaryUrl = URL(string: "\(scheme)://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"),
+              let statusUrl = URL(string: "\(scheme)://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/GetUserStatus") else {
+            return (nil, true)
+        }
 
         var summaryRequest = URLRequest(url: summaryUrl)
         summaryRequest.httpMethod = "POST"
@@ -1079,13 +1125,18 @@ public actor AgyQuotaService {
             async let summaryTask = sharedLocalhostSession.data(for: summaryRequest)
             async let statusTask = sharedLocalhostSession.data(for: statusRequest)
 
-            let (summaryData, _) = try await summaryTask
+            let (summaryData, summaryURLResp) = try await summaryTask
+            if let http = summaryURLResp as? HTTPURLResponse, http.statusCode != 200 {
+                // Wrong scheme (e.g. HTTP sent to an HTTPS port returns 400 "Client sent an HTTP request to an HTTPS server")
+                let retryScheme = (http.statusCode == 400)
+                return (nil, retryScheme)
+            }
             let decoder = JSONDecoder()
             let summaryResp = try decoder.decode(QuotaSummaryResponse.self, from: summaryData)
 
             let payload = summaryResp.response ?? summaryResp.summary ?? summaryResp.rootPayload
             guard let actualPayload = payload else {
-                return nil
+                return (nil, false)
             }
 
             let groups = actualPayload.groups.compactMap { groupPayload -> AgyQuotaGroup? in
@@ -1127,16 +1178,19 @@ public actor AgyQuotaService {
             // If groups is empty, but status call succeeded (e.g. GCP direct project mode or pay-as-you-go)
             if groups.isEmpty {
                 if email != nil || plan != nil {
-                    return AgyQuotaInfo(
-                        email: email,
-                        plan: plan,
-                        groups: [],
-                        googleOneAiCredits: googleOneAiCredits,
-                        minimumCreditAmountForUsage: minimumCreditAmountForUsage,
-                        lastUpdated: now
+                    return (
+                        AgyQuotaInfo(
+                            email: email,
+                            plan: plan,
+                            groups: [],
+                            googleOneAiCredits: googleOneAiCredits,
+                            minimumCreditAmountForUsage: minimumCreditAmountForUsage,
+                            lastUpdated: now
+                        ),
+                        false
                     )
                 }
-                return nil
+                return (nil, false)
             }
 
             let rawInfo = AgyQuotaInfo(
@@ -1151,9 +1205,11 @@ public actor AgyQuotaService {
             if normalizeEmailKey(email) != nil {
                 saveQuotaSnapshotForAccount(info)
             }
-            return info
+            return (info, false)
+        } catch is DecodingError {
+            return (nil, false)
         } catch {
-            return nil
+            return (nil, true)
         }
     }
 }

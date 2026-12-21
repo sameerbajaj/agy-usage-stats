@@ -4472,6 +4472,42 @@ struct agy_usage_statsTests {
         #expect(AgyQuotaInfo.parseResetTime("1797622200")?.timeIntervalSince1970 == 1_797_622_200.0)
         #expect(AgyQuotaInfo.parseResetTime("1797622200000")?.timeIntervalSince1970 == 1_797_622_200.0)
     }
+
+    @Test func testAgyQuotaOrderedSchemesFallback() {
+        #expect(AgyQuotaService.orderedSchemes(forPort: 54399) == ["http", "https"])
+        #expect(AgyQuotaService.orderedSchemes(forPort: 54399, preferred: "https") == ["https", "http"])
+        #expect(
+            AgyQuotaService.orderedSchemes(
+                forPort: 54399,
+                preferred: "http",
+                portSchemes: [54399: "https"]
+            ) == ["https", "http"]
+        )
+        #expect(
+            AgyQuotaService.orderedSchemes(
+                forPort: 54877,
+                preferred: "https",
+                portSchemes: [54877: "http"]
+            ) == ["http", "https"]
+        )
+    }
+
+    @Test func testMuseSessionCookieDetectionAndBrowserStorePersistence() {
+        #expect(MuseQuotaService.hasMuseSessionCookie("datr=abc; hatch_sess=valid_token; wd=1440x900") == true)
+        #expect(MuseQuotaService.hasMuseSessionCookie("datr=abc; hatch_native_auth_csrf=xyz; hatch_native_auth_state=123") == false)
+        #expect(MuseQuotaService.hasMuseSessionCookie("hatch_sess=; datr=abc") == false)
+        #expect(MuseQuotaService.hasMuseSessionCookie("") == false)
+
+        let suiteName = "test-muse-store-\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        #expect(MuseQuotaService.loadBrowserStore(userDefaults: isolatedDefaults) == nil)
+        MuseQuotaService.saveBrowserStore("brave/Default", userDefaults: isolatedDefaults)
+        #expect(MuseQuotaService.loadBrowserStore(userDefaults: isolatedDefaults) == "brave/Default")
+        MuseQuotaService.saveBrowserStore("   ", userDefaults: isolatedDefaults)
+        #expect(MuseQuotaService.loadBrowserStore(userDefaults: isolatedDefaults) == nil)
+    }
 }
 
 

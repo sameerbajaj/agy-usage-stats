@@ -28,6 +28,7 @@ nonisolated public enum MuseQuotaService {
 
     private struct CachedCookie {
         let header: String
+        let store: String?
         let timestamp: Date
     }
 
@@ -46,12 +47,14 @@ nonisolated public enum MuseQuotaService {
 
     private static let origin = "https://muse.ai"
     private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
-    private static let defaultSeedActionID = "406cd44441421b58cea8309747129141947de9f499"
+    private static let defaultSeedActionID = "40b8543b16fd341fb0eabb78dda06647b09e0e8472"
 
     private static let actionIDDefaultsKey = "agy_museActionId"
+    private static let browserStoreDefaultsKey = "agy_museBrowserStore"
     private static let persistedQuotaDefaultsKey = "agy_lastKnownMuseQuota"
 
     private static let fetchCacheTTL: TimeInterval = 60.0
+    private static let negativeFetchCacheTTL: TimeInterval = 15.0
     private static let autoCookieCacheTTL: TimeInterval = 1800.0 // 30 minutes
 
     private static let lock = NSLock()
@@ -151,6 +154,37 @@ nonisolated public enum MuseQuotaService {
         return raw
     }
 
+    public static func saveBrowserStore(_ store: String?, userDefaults: UserDefaults = defaultStore) {
+        if let store = store?.trimmingCharacters(in: .whitespacesAndNewlines), !store.isEmpty {
+            userDefaults.set(store, forKey: browserStoreDefaultsKey)
+        } else {
+            userDefaults.removeObject(forKey: browserStoreDefaultsKey)
+        }
+    }
+
+    public static func loadBrowserStore(userDefaults: UserDefaults = defaultStore) -> String? {
+        guard let raw = userDefaults.string(forKey: browserStoreDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    /// True when the `Cookie` header contains a non-empty Muse session cookie (`hatch_sess`).
+    /// Prevents probing half-signed-in browser profiles that only carry `hatch_native_auth_*` or `datr`.
+    public static func hasMuseSessionCookie(_ cookieHeader: String) -> Bool {
+        for part in cookieHeader.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let name = String(trimmed[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if name == "hatch_sess" && !value.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
     public static func normalizeManualCookieHeader(_ raw: String?) -> String? {
         guard var trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
@@ -163,6 +197,9 @@ nonisolated public enum MuseQuotaService {
 
     // MARK: - Live Fetch Pipeline
 
+    private static let sessionExpiredMessage = "Muse session expired. Sign in at muse.ai in Brave and refresh."
+    private static let missingSessionMessage = "No muse.ai browser session found. Sign in at muse.ai in Brave (or paste a Cookie header in Settings)."
+
     public static func fetchUsage(
         forceRefresh: Bool = false,
         manualCookieHeader: String? = nil,
@@ -171,9 +208,9 @@ nonisolated public enum MuseQuotaService {
         let now = Date()
         if !forceRefresh {
             let cached = lock.withLock { () -> FetchResult? in
-                guard let entry = cachedFetch, now.timeIntervalSince(entry.timestamp) < fetchCacheTTL else {
-                    return nil
-                }
+                guard let entry = cachedFetch else { return nil }
+                let ttl: TimeInterval = (entry.result.status == .connected) ? fetchCacheTTL : negativeFetchCacheTTL
+                guard now.timeIntervalSince(entry.timestamp) < ttl else { return nil }
                 return entry.result
             }
             if let cached {
@@ -185,62 +222,123 @@ nonisolated public enum MuseQuotaService {
         }
 
         let persistedFallback = loadPersistedQuota(userDefaults: userDefaults, now: now)
-        let normalizedManual = normalizeManualCookieHeader(manualCookieHeader)
-        let usingManualCookie = normalizedManual != nil
 
-        guard var cookieHeader = await resolveCookieHeader(
-            manualHeader: normalizedManual,
-            forceRefresh: forceRefresh && !usingManualCookie
-        ) else {
-            let res = FetchResult(
-                quota: persistedFallback,
-                status: .missingSession("No muse.ai browser session found. Sign in at muse.ai in Brave (or paste a Cookie header in Settings).")
-            )
-            cacheResult(res, at: now)
-            return res
-        }
-
-        var attempt = 0
-        while attempt < 2 {
-            attempt += 1
-            let outcome = await executeSubscriptionFetch(cookie: cookieHeader, userDefaults: userDefaults, now: now)
+        if let manual = normalizeManualCookieHeader(manualCookieHeader) {
+            let outcome = await executeSubscriptionFetch(cookie: manual, userDefaults: userDefaults, now: now)
+            let res: FetchResult
             switch outcome {
             case .success(let quota):
                 savePersistedQuota(quota, userDefaults: userDefaults)
-                let res = FetchResult(quota: quota, status: .connected)
-                cacheResult(res, at: Date())
-                return res
-
+                res = FetchResult(quota: quota, status: .connected)
             case .signedOut:
-                if !usingManualCookie && attempt == 1 {
-                    // Re-sync fresh cookies from Brave via agentcookie once before reporting expired.
-                    lock.withLock { cachedAutoCookie = nil }
-                    if let refreshed = await resolveCookieHeader(manualHeader: nil, forceRefresh: true),
-                       refreshed != cookieHeader {
-                        cookieHeader = refreshed
-                        continue
-                    }
-                }
-                let res = FetchResult(
-                    quota: persistedFallback,
-                    status: .sessionExpired("Muse session expired. Sign in at muse.ai in Brave and refresh.")
-                )
-                cacheResult(res, at: Date())
-                return res
-
+                res = FetchResult(quota: persistedFallback, status: .sessionExpired(sessionExpiredMessage))
             case .failure(let message):
-                let res = FetchResult(quota: persistedFallback, status: .error(message))
-                cacheResult(res, at: Date())
-                return res
+                res = FetchResult(quota: persistedFallback, status: .error(message))
             }
+            cacheResult(res, at: Date())
+            return res
         }
 
-        let res = FetchResult(
-            quota: persistedFallback,
-            status: .sessionExpired("Muse session expired. Sign in at muse.ai in Brave and refresh.")
+        let res = await fetchUsageUsingBrowserSession(
+            forceRefresh: forceRefresh,
+            persistedFallback: persistedFallback,
+            userDefaults: userDefaults,
+            now: now
         )
         cacheResult(res, at: Date())
         return res
+    }
+
+    /// Automatic browser-session path. Cookies are always resolved from ONE browser profile store at a time
+    /// (`agentcookie cookies --domain muse.ai --store <browser/profile>`), because the default union across
+    /// Brave/Ardia/Chrome profiles merges expired cookies with valid ones and causes HTTP 401.
+    private static func fetchUsageUsingBrowserSession(
+        forceRefresh: Bool,
+        persistedFallback: MuseQuotaInfo?,
+        userDefaults: UserDefaults,
+        now: Date
+    ) async -> FetchResult {
+        var triedHeaders: Set<String> = []
+        var sawAnyCookie = false
+        var sawSignedOut = false
+
+        // Warm path: reuse the last working cookie unless explicitly refreshed.
+        if !forceRefresh {
+            let cached = lock.withLock { () -> CachedCookie? in
+                guard let entry = cachedAutoCookie,
+                      now.timeIntervalSince(entry.timestamp) < autoCookieCacheTTL else {
+                    return nil
+                }
+                return entry
+            }
+            if let cached {
+                let outcome = await executeSubscriptionFetch(cookie: cached.header, userDefaults: userDefaults, now: now)
+                switch outcome {
+                case .success(let quota):
+                    savePersistedQuota(quota, userDefaults: userDefaults)
+                    return FetchResult(quota: quota, status: .connected)
+                case .failure(let message):
+                    return FetchResult(quota: persistedFallback, status: .error(message))
+                case .signedOut:
+                    lock.withLock { cachedAutoCookie = nil }
+                    triedHeaders.insert(cached.header)
+                    sawAnyCookie = true
+                    sawSignedOut = true
+                }
+            }
+        }
+
+        guard let executable = findAgentCookieBinary() else {
+            return FetchResult(quota: persistedFallback, status: .missingSession(missingSessionMessage))
+        }
+
+        let persistedStore = loadBrowserStore(userDefaults: userDefaults)
+        let stores = await listAgentCookieStores(executable: executable)
+
+        var candidates: [String?] = [nil]
+        if !stores.isEmpty {
+            let preferred = forceRefresh ? nil : persistedStore
+            candidates = GeminiWebQuotaService.prioritizeBrowserStores(stores, preferredStore: preferred).map { Optional($0) } + [nil]
+        }
+
+        for candidateStore in candidates {
+            guard let header = await fetchCookieHeader(executable: executable, store: candidateStore),
+                  !header.isEmpty else {
+                continue
+            }
+            if candidateStore != nil && !hasMuseSessionCookie(header) {
+                continue
+            }
+            if !triedHeaders.insert(header).inserted {
+                continue
+            }
+            sawAnyCookie = true
+
+            let outcome = await executeSubscriptionFetch(cookie: header, userDefaults: userDefaults, now: now)
+            switch outcome {
+            case .success(let quota):
+                lock.withLock {
+                    cachedAutoCookie = CachedCookie(header: header, store: candidateStore, timestamp: Date())
+                }
+                if let candidateStore {
+                    saveBrowserStore(candidateStore, userDefaults: userDefaults)
+                }
+                savePersistedQuota(quota, userDefaults: userDefaults)
+                return FetchResult(quota: quota, status: .connected)
+
+            case .signedOut:
+                sawSignedOut = true
+                continue
+
+            case .failure(let message):
+                return FetchResult(quota: persistedFallback, status: .error(message))
+            }
+        }
+
+        if sawSignedOut || sawAnyCookie {
+            return FetchResult(quota: persistedFallback, status: .sessionExpired(sessionExpiredMessage))
+        }
+        return FetchResult(quota: persistedFallback, status: .missingSession(missingSessionMessage))
     }
 
     private enum InternalOutcome {
@@ -584,33 +682,19 @@ nonisolated public enum MuseQuotaService {
 
     // MARK: - Automatic Browser Cookie Resolution (`agentcookie`)
 
-    private static func resolveCookieHeader(manualHeader: String?, forceRefresh: Bool) async -> String? {
-        if let manualHeader, !manualHeader.isEmpty {
-            return manualHeader
+    private static func listAgentCookieStores(executable: String) async -> [String] {
+        guard let raw = await runAgentCookieProcess(executablePath: executable, arguments: ["stores"]) else {
+            return []
         }
-        let now = Date()
-        if !forceRefresh {
-            let cached = lock.withLock { () -> String? in
-                guard let entry = cachedAutoCookie, now.timeIntervalSince(entry.timestamp) < autoCookieCacheTTL else {
-                    return nil
-                }
-                return entry.header
-            }
-            if let cached {
-                return cached
-            }
-        }
+        return GeminiWebQuotaService.parseAgentCookieStores(raw)
+    }
 
-        guard let executable = findAgentCookieBinary() else {
-            return nil
+    private static func fetchCookieHeader(executable: String, store: String?) async -> String? {
+        var args = ["cookies", "--domain", "muse.ai"]
+        if let store, !store.isEmpty {
+            args.append(contentsOf: ["--store", store])
         }
-        guard let cookie = await runAgentCookieProcess(executablePath: executable) else {
-            return nil
-        }
-        lock.withLock {
-            cachedAutoCookie = CachedCookie(header: cookie, timestamp: Date())
-        }
-        return cookie
+        return await runAgentCookieProcess(executablePath: executable, arguments: args)
     }
 
     private static func findAgentCookieBinary() -> String? {
@@ -628,12 +712,12 @@ nonisolated public enum MuseQuotaService {
         return nil
     }
 
-    private static func runAgentCookieProcess(executablePath: String) async -> String? {
+    private static func runAgentCookieProcess(executablePath: String, arguments: [String]) async -> String? {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: executablePath)
-                proc.arguments = ["cookies", "--domain", "muse.ai"]
+                proc.arguments = arguments
 
                 let outPipe = Pipe()
                 let errPipe = Pipe()
