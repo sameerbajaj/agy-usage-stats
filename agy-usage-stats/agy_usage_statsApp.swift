@@ -218,6 +218,7 @@ public struct CompactMenuBarSlotData: Equatable {
     public let isIdle: Bool
     public let windowBadge: WindowBadge?
     public let modelBadge: ModelBadge?
+    public let accountTag: String?
 
     public init(
         kind: Kind = .antigravity,
@@ -229,7 +230,8 @@ public struct CompactMenuBarSlotData: Equatable {
         accentColor: NSColor = MenuBarPresentationResolver.healthyGreenColor,
         isIdle: Bool = false,
         windowBadge: WindowBadge? = nil,
-        modelBadge: ModelBadge? = nil
+        modelBadge: ModelBadge? = nil,
+        accountTag: String? = nil
     ) {
         self.kind = kind
         self.remainingFraction = max(0.0, min(1.0, remainingFraction))
@@ -241,6 +243,7 @@ public struct CompactMenuBarSlotData: Equatable {
         self.isIdle = isIdle
         self.windowBadge = windowBadge
         self.modelBadge = modelBadge
+        self.accountTag = accountTag
     }
 }
 
@@ -743,8 +746,25 @@ public enum AgyMenuBarRenderer {
 
     public static func resolveCompactRowGlyphs(for slots: [CompactMenuBarSlotData]) -> [CompactRowGlyph] {
         if slots.count == 2 && slots[0].kind == .geminiWeb && slots[1].kind == .geminiWeb {
+            let t0 = slots[0].accountTag?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let t1 = slots[1].accountTag?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let w0 = slots[0].windowBadge
             let w1 = slots[1].windowBadge
+            if !t0.isEmpty && !t1.isEmpty && t0 != t1 {
+                if w0 == w1 {
+                    return [.text(t0), .text(t1)]
+                }
+                return slots.map { slot in
+                    let tag = slot.accountTag ?? "G"
+                    let suffix: String
+                    switch slot.windowBadge {
+                    case .fiveHour: suffix = "5"
+                    case .weekly: suffix = "w"
+                    case .auto, .none: suffix = ""
+                    }
+                    return .text("\(tag)\(suffix)")
+                }
+            }
             if w0 != w1 {
                 return [
                     .text(w0?.rawValue ?? "5h"),
@@ -865,7 +885,8 @@ public enum AgyMenuBarRenderer {
             }
             let wb = s.windowBadge?.rawValue ?? ""
             let mb = s.modelBadge?.rawValue ?? ""
-            return "\(k)_\(mb)_\(wb)_\(rf)_\(dp)_\(pm)_\(s.resetShortText ?? "")_\(s.pacing?.status.hashValue ?? 0)"
+            let at = s.accountTag ?? ""
+            return "\(k)_\(mb)_\(wb)_\(at)_\(rf)_\(dp)_\(pm)_\(s.resetShortText ?? "")_\(s.pacing?.status.hashValue ?? 0)"
         }.joined(separator: "|")
         let cacheKey = "compact_\(barsOnly)_\(detail.rawValue)_\(includeIcons)_\(museIconStyle.rawValue)_\(colorByPacing)_\(slotKeys)_\(spendBadge?.text ?? "")_\(spendBadge?.icon.hashValue ?? 0)"
         if let cached = cachedCompactIcon, cached.key == cacheKey {

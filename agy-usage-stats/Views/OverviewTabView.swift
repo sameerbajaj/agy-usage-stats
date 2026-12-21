@@ -67,7 +67,7 @@ public struct OverviewTabView: View {
     private enum ResolvedTabSelection {
         case subscription(SubscriptionAccountSummary)
         case muse
-        case geminiWeb
+        case geminiWeb(accountKey: String)
         case gcp(project: String)
         case all
     }
@@ -268,6 +268,14 @@ public struct OverviewTabView: View {
             if primaryTabs.contains(where: { $0.id == storedId }) {
                 return storedId
             }
+            // Legacy single-tab ID migrates seamlessly to the first Gemini Web tab.
+            if storedId == "gemini-web",
+               let firstGw = primaryTabs.first(where: {
+                   if case .geminiWeb = $0 { return true }
+                   return false
+               }) {
+                return firstGw.id
+            }
             if storedId.hasPrefix("sub:") {
                 let emailKey = String(storedId.dropFirst(4)).lowercased()
                 if overflowSubscriptions.contains(where: { $0.id == emailKey }) {
@@ -288,7 +296,10 @@ public struct OverviewTabView: View {
         }) {
             return firstSub.id
         }
-        return AccountTabItem.all.id
+        if primaryTabs.contains(where: { $0.id == AccountTabItem.all.id }) {
+            return AccountTabItem.all.id
+        }
+        return primaryTabs.first?.id ?? AccountTabItem.all.id
     }
 
     public static func accountCost(in bucket: UsageTimeBucket, emailKey: String) -> Double {
@@ -412,8 +423,9 @@ public struct OverviewTabView: View {
         if activeId == "muse" && viewModel.showMuseTracking {
             selection = .muse
             accountFilter = .all
-        } else if activeId == "gemini-web" && viewModel.showGeminiWebTracking {
-            selection = .geminiWeb
+        } else if (activeId == "gemini-web" || activeId.hasPrefix("gemini-web:")) && viewModel.showGeminiWebTracking {
+            let key = activeId.hasPrefix("gemini-web:") ? String(activeId.dropFirst(11)).lowercased() : ""
+            selection = .geminiWeb(accountKey: key)
             accountFilter = .all
         } else if activeId == "gcp" {
             selection = .gcp(project: viewModel.stats.gcpProject ?? "clawdbot-485304")
@@ -656,8 +668,8 @@ public struct OverviewTabView: View {
                         subscriptionTabBody(summary: summary, snapshot: snapshot)
                     case .muse:
                         museTabBody()
-                    case .geminiWeb:
-                        geminiWebTabBody()
+                    case .geminiWeb(let accountKey):
+                        geminiWebTabBody(accountKey: accountKey)
                     case .gcp(let project):
                         gcpTabBody(project: project, snapshot: snapshot)
                     case .all:
@@ -753,12 +765,12 @@ public struct OverviewTabView: View {
                             Button {
                                 withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
                                     viewModel.showGeminiWebTracking = false
-                                    if selectedAccountTabId == "gemini-web" {
+                                    if selectedAccountTabId == tab.id || selectedAccountTabId == "gemini-web" {
                                         selectedAccountTabId = "auto"
                                     }
                                 }
                             } label: {
-                                Label("Hide 'Gemini' tab", systemImage: "eye.slash")
+                                Label("Hide 'Gemini Web'", systemImage: "eye.slash")
                             }
                         } else if case .gcp = tab {
                             Button {
@@ -882,8 +894,8 @@ public struct OverviewTabView: View {
             return label
         case .muse:
             return "Muse"
-        case .geminiWeb:
-            return "Gemini"
+        case .geminiWeb(_, let label):
+            return label
         case .gcp:
             return "GCP"
         case .all:
@@ -1608,9 +1620,10 @@ public struct OverviewTabView: View {
     // MARK: - Case 1c: Gemini Web (gemini.google.com) Tab View
 
     @ViewBuilder
-    private func geminiWebTabBody() -> some View {
+    private func geminiWebTabBody(accountKey: String) -> some View {
         let geminiAccent = Color(red: 0.26, green: 0.52, blue: 0.96)
-        let quota = viewModel.geminiWebQuota?.normalizedForCurrentTime()
+        let quota = viewModel.geminiWebQuota(forAccountKey: accountKey)?.normalizedForCurrentTime()
+        let resolvedKey = quota?.accountKey ?? accountKey
 
         VStack(spacing: 0) {
             // Identity Header Row
@@ -1663,51 +1676,6 @@ public struct OverviewTabView: View {
             .padding(.vertical, 9)
 
             Rectangle().fill(theme.divider).frame(height: 1)
-
-            if viewModel.geminiWebAccounts.count > 1 {
-                HStack(spacing: 4) {
-                    ForEach(viewModel.geminiWebAccounts, id: \.accountKey) { acct in
-                        let isSelected = acct.accountKey == quota?.accountKey
-                        let primaryRem = acct.primaryWindow.map { QuotaPacing.formatSmartPercent($0.remainingPercent) }
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.15)) {
-                                selectedGeminiWebDayKey = nil
-                                viewModel.selectGeminiWebAccount(acct.accountKey)
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(acct.shortAccountLabel)
-                                    .font(.system(size: 9.5, weight: isSelected ? .bold : .medium, design: .rounded))
-                                    .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
-                                    .lineLimit(1)
-                                if let primaryRem {
-                                    Text(primaryRem)
-                                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(isSelected ? geminiAccent : theme.textTertiary)
-                                }
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(isSelected ? geminiAccent.opacity(0.14) : Color.clear)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(isSelected ? geminiAccent.opacity(0.45) : theme.cardStroke.opacity(0.45), lineWidth: 0.6)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 6))
-                        }
-                        .buttonStyle(.plain)
-                        .help(acct.accountEmail ?? "u/\(acct.authUserIndex ?? 0)")
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-
-                Rectangle().fill(theme.divider).frame(height: 1)
-            }
 
             if let quota, (quota.fiveHour != nil || quota.weekly != nil) {
                 if let fiveHour = quota.fiveHour {
@@ -1862,17 +1830,19 @@ public struct OverviewTabView: View {
         .themedCardStyle(theme: theme)
 
         if let quota, (quota.fiveHour != nil || quota.weekly != nil) {
-            geminiWebCostEstimatorCard(quota: quota, accent: geminiAccent)
+            geminiWebCostEstimatorCard(quota: quota, accountKey: resolvedKey, accent: geminiAccent)
         }
     }
 
     private func geminiWebCostEstimatorCard(
         quota: GeminiWebQuotaInfo,
+        accountKey: String,
         accent: Color
     ) -> some View {
         let now = Date()
         let rate = viewModel.geminiWebEffectiveDollarsPer1000Gxu
-        let resetStartDate = viewModel.geminiWebWeeklyResetStartDate(now: now)
+        let ledger = viewModel.geminiWebCostLedger(forAccountKey: accountKey)
+        let resetStartDate = viewModel.geminiWebWeeklyResetStartDate(forAccountKey: accountKey, now: now)
         let availableTimeframes: [GeminiWebTimeframe] = resetStartDate != nil
             ? [.today, .threeDays, .sinceReset, .week, .month, .all]
             : [.today, .threeDays, .week, .month, .all]
@@ -1882,6 +1852,7 @@ public struct OverviewTabView: View {
             : storedTimeframe
 
         let buckets = viewModel.geminiWebDailyBuckets(
+            forAccountKey: accountKey,
             days: effectiveTimeframe.dayCount,
             sinceDate: effectiveTimeframe == .sinceReset ? resetStartDate : nil,
             now: now
@@ -1894,8 +1865,8 @@ public struct OverviewTabView: View {
             totalCredits = pinnedDay.credits
             totalCost = pinnedDay.estimatedCost
         } else if effectiveTimeframe == .today {
-            totalCredits = viewModel.geminiWebTodayCredits
-            totalCost = viewModel.geminiWebTodayEstimatedCost
+            totalCredits = viewModel.geminiWebTodayCredits(forAccountKey: accountKey)
+            totalCost = GeminiWebCostLedger.estimatedUSD(forCredits: totalCredits, dollarsPer1000Gxu: rate)
         } else {
             totalCredits = buckets.reduce(0.0) { $0 + $1.credits }
             totalCost = GeminiWebCostLedger.estimatedUSD(forCredits: totalCredits, dollarsPer1000Gxu: rate)
@@ -1906,8 +1877,8 @@ public struct OverviewTabView: View {
             return totalCost / Double(buckets.count)
         }()
 
-        let fhLimitFallback = viewModel.geminiWebCostLedger.lastKnownFiveHourLimit
-        let wkLimitFallback = viewModel.geminiWebCostLedger.lastKnownWeeklyLimit
+        let fhLimitFallback = ledger.lastKnownFiveHourLimit
+        let wkLimitFallback = ledger.lastKnownWeeklyLimit
         let fiveHourUsedCost = quota.fiveHour?.usedCredits(fallbackLimit: fhLimitFallback).map {
             GeminiWebCostLedger.estimatedUSD(forCredits: $0, dollarsPer1000Gxu: rate)
         }
@@ -2082,11 +2053,11 @@ public struct OverviewTabView: View {
 
                 Spacer(minLength: 4)
 
-                if viewModel.geminiWebCostLedger.totalTrackedCredits > 0 || !viewModel.geminiWebCostLedger.sameDayFloorByDayKey.isEmpty {
+                if ledger.totalTrackedCredits > 0 || !ledger.sameDayFloorByDayKey.isEmpty {
                     Button {
                         withAnimation(.easeInOut(duration: 0.15)) {
                             selectedGeminiWebDayKey = nil
-                            viewModel.resetGeminiWebCostLedger()
+                            viewModel.resetGeminiWebCostLedger(forAccountKey: accountKey)
                         }
                     } label: {
                         Text("Reset")

@@ -218,7 +218,7 @@ public struct SubscriptionAccountSummary: Identifiable, Equatable {
 public enum AccountTabItem: Identifiable, Equatable {
     case subscription(email: String, label: String, tierBadge: String?, isActive: Bool)
     case muse
-    case geminiWeb
+    case geminiWeb(accountKey: String, label: String)
     case gcp(project: String)
     case all
 
@@ -228,8 +228,8 @@ public enum AccountTabItem: Identifiable, Equatable {
             return "sub:\(email.lowercased())"
         case .muse:
             return "muse"
-        case .geminiWeb:
-            return "gemini-web"
+        case .geminiWeb(let accountKey, _):
+            return accountKey.isEmpty ? "gemini-web" : "gemini-web:\(accountKey.lowercased())"
         case .gcp:
             return "gcp"
         case .all:
@@ -425,8 +425,11 @@ public final class AgyStatsViewModel {
     public func swapCompactSlots() {
         guard compactBottomSlot != .none else { return }
         let oldTop = compactTopSlot
+        let oldTopGw = compactTopGeminiWebAccountKey
         compactTopSlot = compactBottomSlot
         compactBottomSlot = oldTop
+        compactTopGeminiWebAccountKey = compactBottomGeminiWebAccountKey
+        compactBottomGeminiWebAccountKey = oldTopGw
     }
 
     public var showMenuBarRowIcons: Bool {
@@ -627,13 +630,135 @@ public final class AgyStatsViewModel {
         return accounts.first
     }
 
+    public func geminiWebQuota(forAccountKey accountKey: String?) -> GeminiWebQuotaInfo? {
+        let target = accountKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if !target.isEmpty, let match = geminiWebAccounts.first(where: { $0.accountKey == target }) {
+            return match
+        }
+        return geminiWebQuota ?? geminiWebAccounts.first
+    }
+
+    public func geminiWebCostLedger(forAccountKey accountKey: String?) -> GeminiWebCostLedger {
+        guard let acct = geminiWebQuota(forAccountKey: accountKey) else {
+            return geminiWebCostLedger
+        }
+        if let saved = geminiWebCostLedgersByKey[acct.accountKey] {
+            return saved
+        }
+        if acct.accountKey == geminiWebQuota?.accountKey {
+            return geminiWebCostLedger
+        }
+        return .empty
+    }
+
+    public func geminiWebWeeklyResetStartDate(forAccountKey accountKey: String?, now: Date = Date()) -> Date? {
+        guard let weekly = geminiWebQuota(forAccountKey: accountKey)?.normalizedForCurrentTime(now: now).weekly,
+              let resetsAt = weekly.resetsAt,
+              resetsAt > now,
+              weekly.windowDuration > 0 else {
+            return nil
+        }
+        let start = resetsAt.addingTimeInterval(-weekly.windowDuration)
+        return start <= now ? start : nil
+    }
+
+    public func geminiWebDailyBuckets(
+        forAccountKey accountKey: String?,
+        days: Int?,
+        sinceDate: Date? = nil,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [GeminiWebDailyBucket] {
+        var ledger = geminiWebCostLedger(forAccountKey: accountKey)
+        let todayKey = GeminiWebCostLedger.dayKey(for: now, calendar: calendar)
+        if let fiveHour = geminiWebQuota(forAccountKey: accountKey)?.normalizedForCurrentTime(now: now).fiveHour,
+           fiveHour.startedToday(now: now, calendar: calendar),
+           let fhUsed = fiveHour.usedCredits(fallbackLimit: ledger.lastKnownFiveHourLimit),
+           fhUsed > (ledger.sameDayFloorByDayKey[todayKey] ?? 0.0) {
+            ledger.sameDayFloorByDayKey[todayKey] = fhUsed
+        }
+        return ledger.dailyBuckets(
+            days: days,
+            sinceDate: sinceDate,
+            dollarsPer1000Gxu: geminiWebEffectiveDollarsPer1000Gxu,
+            now: now,
+            calendar: calendar
+        )
+    }
+
+    public func geminiWebTodayCredits(forAccountKey accountKey: String?) -> Double {
+        let ledger = geminiWebCostLedger(forAccountKey: accountKey)
+        let tracked = ledger.effectiveTodayCredits()
+        if let fiveHour = geminiWebQuota(forAccountKey: accountKey)?.normalizedForCurrentTime().fiveHour,
+           fiveHour.startedToday(),
+           let fiveHourUsed = fiveHour.usedCredits(fallbackLimit: ledger.lastKnownFiveHourLimit) {
+            return max(tracked, fiveHourUsed)
+        }
+        return tracked
+    }
+
+    public func geminiWebShortAccountTag(for quota: GeminiWebQuotaInfo) -> String? {
+        guard geminiWebAccounts.count > 1 else { return nil }
+        let initials = geminiWebAccounts.map { acct -> String in
+            acct.shortAccountLabel.first.map { String($0).uppercased() } ?? "G"
+        }
+        guard let idx = geminiWebAccounts.firstIndex(where: { $0.accountKey == quota.accountKey }) else {
+            return quota.shortAccountLabel.first.map { String($0).uppercased() } ?? "G"
+        }
+        let candidate = initials[idx]
+        if initials.filter({ $0 == candidate }).count == 1 {
+            return candidate
+        }
+        return "G\(idx + 1)"
+    }
+
+    public static func geminiWebTabLabel(for quota: GeminiWebQuotaInfo, allAccounts: [GeminiWebQuotaInfo]) -> String {
+        guard allAccounts.count > 1 else { return "Gemini" }
+        let label = quota.shortAccountLabel
+        if label.count <= 8 {
+            return label
+        }
+        return String(label.prefix(7)) + "…"
+    }
+
+    public func resetGeminiWebCostLedger(forAccountKey accountKey: String?) {
+        guard let target = geminiWebQuota(forAccountKey: accountKey) else {
+            resetGeminiWebCostLedger()
+            return
+        }
+        var fresh = GeminiWebCostLedger.empty
+        _ = fresh.recordSnapshot(target, at: target.lastUpdated, recordSameDayFloor: false)
+        geminiWebCostLedgersByKey[target.accountKey] = fresh
+        GeminiWebQuotaService.saveCostLedgersByAccount(geminiWebCostLedgersByKey, userDefaults: userDefaults)
+        if target.accountKey == geminiWebQuota?.accountKey {
+            geminiWebCostLedger = fresh
+            GeminiWebQuotaService.saveCostLedger(fresh, userDefaults: userDefaults)
+        }
+    }
+
     public var selectedGeminiWebAccountEmail: String {
         didSet {
             userDefaults.set(selectedGeminiWebAccountEmail, forKey: "agy_selectedGeminiWebAccountEmail")
         }
     }
 
-    public var geminiWebAccounts: [GeminiWebQuotaInfo] = []
+    public var compactTopGeminiWebAccountKey: String {
+        didSet {
+            userDefaults.set(compactTopGeminiWebAccountKey, forKey: "agy_compactTopGeminiWebAccountKey")
+        }
+    }
+
+    public var compactBottomGeminiWebAccountKey: String {
+        didSet {
+            userDefaults.set(compactBottomGeminiWebAccountKey, forKey: "agy_compactBottomGeminiWebAccountKey")
+        }
+    }
+
+    public var geminiWebAccounts: [GeminiWebQuotaInfo] = [] {
+        didSet {
+            _cachedPrimaryAccountTabs = nil
+        }
+    }
     private var geminiWebCostLedgersByKey: [String: GeminiWebCostLedger] = [:]
     public var geminiWebQuota: GeminiWebQuotaInfo? = nil
     public var geminiWebFetchStatus: GeminiWebFetchStatus = .idle
@@ -1195,7 +1320,16 @@ public final class AgyStatsViewModel {
             tabs.append(.muse)
         }
         if showGeminiWebTracking {
-            tabs.append(.geminiWeb)
+            if geminiWebAccounts.isEmpty {
+                tabs.append(.geminiWeb(accountKey: "", label: "Gemini"))
+            } else {
+                for acct in geminiWebAccounts {
+                    tabs.append(.geminiWeb(
+                        accountKey: acct.accountKey,
+                        label: Self.geminiWebTabLabel(for: acct, allAccounts: geminiWebAccounts)
+                    ))
+                }
+            }
         }
         if showGcpTab && (stats.gcpTotalCost > 0 || stats.gcpTodayCost > 0 || gcpCreditPool > 0 || stats.isGcpActive) {
             tabs.append(.gcp(project: stats.gcpProject ?? "clawdbot-485304"))
@@ -1410,6 +1544,8 @@ public final class AgyStatsViewModel {
         }
 
         self.selectedGeminiWebAccountEmail = userDefaults.string(forKey: "agy_selectedGeminiWebAccountEmail") ?? ""
+        self.compactTopGeminiWebAccountKey = userDefaults.string(forKey: "agy_compactTopGeminiWebAccountKey") ?? ""
+        self.compactBottomGeminiWebAccountKey = userDefaults.string(forKey: "agy_compactBottomGeminiWebAccountKey") ?? ""
         self.geminiWebCostLedgersByKey = GeminiWebQuotaService.loadCostLedgersByAccount(userDefaults: userDefaults)
         self.geminiWebCostLedger = GeminiWebQuotaService.loadCostLedger(userDefaults: userDefaults)
         
@@ -2033,7 +2169,11 @@ public final class AgyStatsViewModel {
         }
     }
 
-    public func resolveCompactSlot(_ source: MenuBarSlotSource, now: Date = Date()) -> CompactMenuBarSlotData? {
+    public func resolveCompactSlot(
+        _ source: MenuBarSlotSource,
+        now: Date = Date(),
+        geminiWebAccountKey: String? = nil
+    ) -> CompactMenuBarSlotData? {
         switch source {
         case .none:
             return nil
@@ -2057,7 +2197,8 @@ public final class AgyStatsViewModel {
             )
 
         case .geminiWebFiveHour, .geminiWebWeekly:
-            guard showGeminiWebTracking, let gw = geminiWebQuota?.normalizedForCurrentTime(now: now) else {
+            guard showGeminiWebTracking,
+                  let gw = geminiWebQuota(forAccountKey: geminiWebAccountKey)?.normalizedForCurrentTime(now: now) else {
                 return nil
             }
             let isFiveHour = (source == .geminiWebFiveHour)
@@ -2075,7 +2216,8 @@ public final class AgyStatsViewModel {
                 accentColor: MenuBarPresentationResolver.geminiWebBlueColor,
                 isIdle: false,
                 windowBadge: isFiveHour ? .fiveHour : .weekly,
-                modelBadge: .geminiWeb
+                modelBadge: .geminiWeb,
+                accountTag: geminiWebShortAccountTag(for: gw)
             )
 
         case .agyActiveFiveHour, .agyActiveWeekly, .agyActiveAuto,
@@ -2159,8 +2301,8 @@ public final class AgyStatsViewModel {
 
         if menuBarLayoutStyle == .compactStacked || menuBarLayoutStyle == .barsOnly {
             let slots = [
-                resolveCompactSlot(compactTopSlot),
-                resolveCompactSlot(compactBottomSlot)
+                resolveCompactSlot(compactTopSlot, geminiWebAccountKey: compactTopGeminiWebAccountKey),
+                resolveCompactSlot(compactBottomSlot, geminiWebAccountKey: compactBottomGeminiWebAccountKey)
             ].compactMap { $0 }
 
             if !slots.isEmpty {

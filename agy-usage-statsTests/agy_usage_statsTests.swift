@@ -3986,11 +3986,14 @@ struct agy_usage_statsTests {
         vm.stats = stats
 
         // 2. Gemini Web tab is enabled by default and hides cleanly when toggled off
-        #expect(vm.primaryAccountTabs.contains(.geminiWeb))
+        let hasGeminiWebTab: ([AccountTabItem]) -> Bool = { tabs in
+            tabs.contains { if case .geminiWeb = $0 { return true }; return false }
+        }
+        #expect(hasGeminiWebTab(vm.primaryAccountTabs))
         vm.showGeminiWebTracking = false
-        #expect(!vm.primaryAccountTabs.contains(.geminiWeb))
+        #expect(!hasGeminiWebTab(vm.primaryAccountTabs))
         vm.showGeminiWebTracking = true
-        #expect(vm.primaryAccountTabs.contains(.geminiWeb))
+        #expect(hasGeminiWebTab(vm.primaryAccountTabs))
 
         // 3. Slot resolution and smart glyphs
         let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
@@ -4564,6 +4567,40 @@ struct agy_usage_statsTests {
         vm.selectGeminiWebAccount(acct0.accountKey)
         #expect(vm.geminiWebQuota?.accountEmail == "primary@gmail.com")
         #expect(vm.geminiWebCostLedger.lastAccountKey == acct0.accountKey)
+
+        // Separate popover tabs for each Gemini Web account + legacy ID migration
+        let gwTabs = vm.primaryAccountTabs.filter {
+            if case .geminiWeb = $0 { return true }
+            return false
+        }
+        #expect(gwTabs.count == 2)
+        #expect(gwTabs[0].id == "gemini-web:primary@gmail.com")
+        #expect(gwTabs[1].id == "gemini-web:secondary@gmail.com")
+        #expect(OverviewTabView.resolveSelectedTabId(
+            storedId: "gemini-web",
+            primaryTabs: vm.primaryAccountTabs,
+            overflowSubscriptions: []
+        ) == "gemini-web:primary@gmail.com")
+
+        // Turning off 'All' and 'GCP' never leaves a phantom 'All' tab
+        vm.showGcpTab = false
+        vm.showAllAccountTab = false
+        #expect(!vm.primaryAccountTabs.contains(where: { $0.id == "all" }))
+        #expect(OverviewTabView.resolveSelectedTabId(
+            storedId: "all",
+            primaryTabs: vm.primaryAccountTabs,
+            overflowSubscriptions: []
+        ) == vm.primaryAccountTabs.first?.id)
+
+        // Dual Gemini Web menu bar slots produce distinct account tags ('P' and 'S')
+        let topSlot = vm.resolveCompactSlot(.geminiWebWeekly, now: now, geminiWebAccountKey: acct0.accountKey)
+        let bottomSlot = vm.resolveCompactSlot(.geminiWebWeekly, now: now, geminiWebAccountKey: acct1.accountKey)
+        #expect(topSlot?.accountTag == "P")
+        #expect(bottomSlot?.accountTag == "S")
+        #expect(abs((topSlot?.displayPercent ?? 0) - 20.0) < 0.01)
+        #expect(abs((bottomSlot?.displayPercent ?? 0) - 95.5) < 0.01)
+        let glyphs = AgyMenuBarRenderer.resolveCompactRowGlyphs(for: [topSlot!, bottomSlot!])
+        #expect(glyphs == [.text("P"), .text("S")])
     }
 }
 
