@@ -4512,8 +4512,96 @@ struct agy_usage_statsTests {
         #expect(MuseQuotaService.loadBrowserStore(userDefaults: isolatedDefaults) == nil)
     }
 
+    @Test func testMuseResilientDiscoveryScopedCookiesAndFlightParsing() {
+        // 1. Tail-first scan ordering puts late app chunks (e.g. index 113/120) at the very front with zero 96-chunk cap
+        let manyPaths = (0..<125).map { "/_next/static/immutable/chunks/chunk-\($0).js" }
+        let ordered = MuseQuotaService.prioritizedScanOrder(manyPaths)
+        #expect(ordered.count == 125)
+        #expect(ordered.first == "/_next/static/immutable/chunks/chunk-124.js")
+        #expect(ordered.last == "/_next/static/immutable/chunks/chunk-0.js")
+
+        // 2. Subdirectory chunk path extraction
+        let subHtml = """
+        <script src="/_next/static/immutable/chunks/2jmgcmyhq1qdh.js"></script>
+        <script src="/_next/static/chunks/app/subscriptions/page-abc.js"></script>
+        """
+        #expect(MuseQuotaService.extractChunkPaths(from: subHtml) == [
+            "/_next/static/immutable/chunks/2jmgcmyhq1qdh.js",
+            "/_next/static/chunks/app/subscriptions/page-abc.js"
+        ])
+
+        // 3. Action candidates: exact fetchSubscriptionAction prioritized ahead of fallback subscription/usage actions
+        let multiActionsJS = """
+        let a=(0,b.createServerReference)("1111111111111111111111111111111111111111",b.callServer,void 0,b.findSourceMapURL,"getSubscriptionUsageAction");
+        let c=(0,b.createServerReference)('40c985ea28ddf1a46e03882544f090568fddef8571',b.callServer,void 0,b.findSourceMapURL,'fetchSubscriptionAction');
+        """
+        let candidates = MuseQuotaService.extractActionCandidates(from: multiActionsJS)
+        #expect(candidates.count == 2)
+        #expect(candidates[0].id == "40c985ea28ddf1a46e03882544f090568fddef8571")
+        #expect(candidates[0].isExactMatch == true)
+        #expect(candidates[1].id == "1111111111111111111111111111111111111111")
+        #expect(candidates[1].isExactMatch == false)
+
+        // 4. Lazy module loaders: handles both await x.A(id) and .A(id).then(...) variants
+        let lazyJS = """
+        let{HatchSettingsDialogContent:b}=await a.A(862035);
+        a.A(434304).then(({preloadHatchSettingsData:a})=>a());
+        a.A(94662).then(a=>({HatchPreShellSettingsDialog:a.HatchCvmReplacementSettingsDialog}));
+        ,862035,a=>{a.v(b=>Promise.all(["static/immutable/chunks/237lm0-il.js"].map(b=>a.l(b))))}
+        ,434304,a=>{a.v(b=>Promise.all(["static/immutable/chunks/2k15wo_12g5oq.js"].map(b=>a.l(b))))}
+        """
+        let modIDs = MuseQuotaService.extractRelevantLazyModuleIDs(from: lazyJS)
+        #expect(modIDs.contains("862035"))
+        #expect(modIDs.contains("434304"))
+        #expect(modIDs.contains("94662"))
+        let chunkMap = MuseQuotaService.extractAllModuleChunkMappings(from: lazyJS)
+        #expect(chunkMap["862035"] == ["/_next/static/immutable/chunks/237lm0-il.js"])
+        #expect(chunkMap["434304"] == ["/_next/static/immutable/chunks/2k15wo_12g5oq.js"])
+
+        // 5. Rediscovery triggers on 400/404/405/409/422/500/200 but NEVER on 401/403/auth redirect
+        #expect(MuseQuotaService.needsActionRediscovery(status: 409) == true)
+        #expect(MuseQuotaService.needsActionRediscovery(status: 500, body: "Failed to find Server Action") == true)
+        #expect(MuseQuotaService.needsActionRediscovery(status: 200, body: "0:E{\"message\":\"stale\"}") == true)
+        #expect(MuseQuotaService.needsActionRediscovery(status: 401) == false)
+        #expect(MuseQuotaService.needsActionRediscovery(status: 403) == false)
+        #expect(MuseQuotaService.needsActionRediscovery(status: 302, location: "https://auth.muse.ai/login") == false)
+
+        // 6. Strict RFC 6265 cookie scoping rejects auth.muse.ai and lets host-only override wildcard
+        let cookieJSON = Data("""
+        [
+          {"name":"hatch_sess","value":"wildcard_old","domain":".muse.ai","path":"/"},
+          {"name":"hatch_sess","value":"host_fresh","domain":"muse.ai","path":"/"},
+          {"name":"hatch_sess","value":"auth_subdomain","domain":"auth.muse.ai","path":"/"},
+          {"name":"datr","value":"d123","domain":".muse.ai","path":"/"},
+          {"name":"other","value":"ignored","domain":"example.com","path":"/"}
+        ]
+        """.utf8)
+        let scoped = MuseQuotaService.buildScopedCookieHeader(fromJSON: cookieJSON, requestPath: "/")
+        #expect(scoped == "hatch_sess=host_fresh; datr=d123")
+
+        // 7. Safe redirect guard
+        #expect(MuseQuotaService.isSafeSameOriginRedirect(URL(string: "https://muse.ai/chat")!) == true)
+        #expect(MuseQuotaService.isSafeSameOriginRedirect(URL(string: "https://muse.ai/login")!) == false)
+        #expect(MuseQuotaService.isSafeSameOriginRedirect(URL(string: "https://auth.muse.ai/oauth")!) == false)
+        #expect(MuseQuotaService.isSafeSameOriginRedirect(URL(string: "https://www.facebook.com/")!) == false)
+
+        // 8. Resilient Flight response parsing (ms epoch + string percentUsed + nested data)
+        let msFlight = """
+        1:{"data":{"subscription":{"subscriptionType":"PRO","tier":{"name":"Muse Pro"},"usage":{"percentUsed":"14.5","resetsAt":1798650421000,"quotaStatus":"SUFFICIENT"}}}}
+        """
+        let now = Date(timeIntervalSince1970: 1798045621)
+        let parsed = MuseQuotaService.parseFlightResponse(msFlight, now: now)
+        #expect(parsed != nil)
+        #expect(parsed?.planName == "Muse Pro")
+        #expect(parsed?.percentUsed == 14.5)
+        #expect(parsed?.resetsAt?.timeIntervalSince1970 == 1798650421.0)
+
+        let failedFlight = #"1:{"success":false,"error":"Unauthorized"}"#
+        #expect(MuseQuotaService.parseFlightResponse(failedFlight, now: now) == nil)
+    }
+
     @Test func testGeminiWebMultiAccountPersistenceAndSwitching() {
-        let now = Date(timeIntervalSince1970: 1_797_878_000)
+        let now = Date()
         #expect(GeminiWebQuotaService.authUserPrefix(nil) == "")
         #expect(GeminiWebQuotaService.authUserPrefix(0) == "/u/0")
         #expect(GeminiWebQuotaService.authUserPrefix(2) == "/u/2")

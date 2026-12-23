@@ -2513,7 +2513,11 @@ public final class AgyStatsViewModel {
                 async let agyTask: Void? = self?.refreshQuotaOnly()
                 async let museTask: Void = {
                     if let self, self.showMuseTracking {
-                        let shouldPollMuse = self.lastMuseRefreshAt.map { Date().timeIntervalSince($0) >= 300.0 } ?? true
+                        let pollInterval: TimeInterval = {
+                            if case .error = self.museFetchStatus { return 60.0 }
+                            return 300.0
+                        }()
+                        let shouldPollMuse = self.lastMuseRefreshAt.map { Date().timeIntervalSince($0) >= pollInterval } ?? true
                         if shouldPollMuse {
                             await self.refreshMuseQuota(forceRefresh: false)
                         }
